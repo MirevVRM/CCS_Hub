@@ -95,6 +95,7 @@ def generate_explanations(plants: List[Plant],
             continue
             
         # Calculate earliest feasible start based on horizon
+        storage_shrunk_starts = False
         for calendar_year in range(sys_params.start_year, sys_params.start_year + sys_params.planning_horizon_y):
             t_index = calendar_year - sys_params.start_year + 1
             life_at_start = plant.remaining_life_y - (t_index - 1)
@@ -104,7 +105,10 @@ def generate_explanations(plants: List[Plant],
                 
             years_active = min(life_at_start, sys_params.start_year + sys_params.planning_horizon_y - calendar_year)
             if years_active >= sys_params.minimum_connection_time_y:
-                theoretical_allowed_starts.append(calendar_year)
+                if (years_active * annual_cap) <= sys_params.cumulative_storage_capacity_mt:
+                    theoretical_allowed_starts.append(calendar_year)
+                else:
+                    storage_shrunk_starts = True
                 
         if not theoretical_allowed_starts:
             exp = DecisionExplanation(
@@ -157,7 +161,10 @@ def generate_explanations(plants: List[Plant],
             )
             
             if actual_start == earliest_start:
-                exp.explanation_text = "Plant was selected and started at the earliest feasible year. There were no conflicting constraints blocking early connection."
+                if storage_shrunk_starts:
+                    exp.explanation_text = f"Plant was selected and started at the earliest mathematically allowed year ({actual_start}). Earlier connection years were explicitly forbidden by the algorithm because the plant's cumulative captured CO2 over its active lifetime would have exceeded the entire global storage capacity of the hub."
+                else:
+                    exp.explanation_text = "Plant was selected and started at the earliest feasible year. There were no conflicting constraints blocking early connection."
             else:
                 # Need to check why it was delayed
                 blocked_years = []

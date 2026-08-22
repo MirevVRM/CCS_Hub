@@ -1,6 +1,6 @@
 import pulp
 from dataclasses import dataclass
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Callable
 from models import Plant, SystemParameters, PlantOptResult, YearlyOptResult, SystemSummaryResult
 
 # Epsilon parameter to ensure numerical stability when fixing maximum capacity for stage 2
@@ -72,9 +72,14 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
         capture_cost_if_started_euro=capture_cost_if_started_euro
     )
 
-def build_and_solve_optimizations(model_data: ModelData) -> Optional[Dict[Tuple[int, int], float]]:
+def build_and_solve_optimizations(model_data: ModelData, log_callback: Callable[[str], None] = None) -> Optional[Dict[Tuple[int, int], float]]:
+    def log(msg: str):
+        print(msg)
+        if log_callback:
+            log_callback(msg)
+
     if not model_data.allowed_starts:
-        print("[Warning] No allowed starts after filtering. Returning empty solution without calling solver.")
+        log("⚠️ No allowed starts after filtering. Returning empty solution without calling solver.")
         return {}
 
     # ------------------ STAGE 1: Maximize Captured CO2 ------------------
@@ -123,16 +128,16 @@ def build_and_solve_optimizations(model_data: ModelData) -> Optional[Dict[Tuple[
         if active_in_t:
             stage1 += pulp.lpSum(active_in_t) <= model_data.sys.annual_hub_capacity_mtpy, f"HubCapacity_Y{t}"
 
-    print(f"Solving Stage 1 with {len(model_data.allowed_starts)} possible start decisions...")
+    log(f"⚙️ Solving Stage 1 with {len(model_data.allowed_starts)} possible start decisions...")
     solver_status_1 = stage1.solve(pulp.PULP_CBC_CMD(msg=False))
     
-    print(f"[Solver Status Stage 1]: {pulp.LpStatus[solver_status_1]}")
+    log(f"[Solver Status Stage 1]: {pulp.LpStatus[solver_status_1]}")
     if pulp.LpStatus[solver_status_1] != "Optimal":
-        print(f"[Optimization Error]: Stage 1 could not find an optimal solution (possible infeasibility).")
+        log(f"❌ [Optimization Error]: Stage 1 could not find an optimal solution (possible infeasibility).")
         return None
         
     max_total_captured_co2 = pulp.value(total_captured_expr)
-    print(f"Stage 1 completed. Max Captured CO2: {max_total_captured_co2:.4f} Mt")
+    log(f"✅ Stage 1 completed. Max Captured CO2: {max_total_captured_co2:.4f} Mt")
 
     # ------------------ STAGE 2: Minimize Cost ------------------
     # Now we minimize cost, subject to maintaining the max CO2 captured in Stage 1
@@ -156,8 +161,14 @@ def build_and_solve_optimizations(model_data: ModelData) -> Optional[Dict[Tuple[
         for pt in model_data.allowed_starts
     )
 
+    # Add a small deterministic penalty to prefer earlier start years when costs are equivalent
+    tie_breaker_penalty = pulp.lpSum(
+        start_decision_2[pt] * pt[1] * 1.0  # 1 Euro penalty per year of delay
+        for pt in model_data.allowed_starts
+    )
+
     # Objective Stage 2
-    stage2 += total_cost_expr_2
+    stage2 += total_cost_expr_2 + tie_breaker_penalty
 
     # Add constraints from stage 1
     for p in model_data.plants:
@@ -181,28 +192,19 @@ def build_and_solve_optimizations(model_data: ModelData) -> Optional[Dict[Tuple[
     # New constraint: Ensure Q >= Q_max - epsilon to avoid float inaccuracies
     stage2 += total_captured_expr_2 >= max_total_captured_co2 - EPSILON, "MaxCapturedTarget"
 
-    print("\nSolving Stage 2 (Minimize Cost)...")
+    log("⚙️ Solving Stage 2 (Minimize Cost)...")
     solver_status_2 = stage2.solve(pulp.PULP_CBC_CMD(msg=False))
     
-    print(f"[Solver Status Stage 2]: {pulp.LpStatus[solver_status_2]}")
+    log(f"[Solver Status Stage 2]: {pulp.LpStatus[solver_status_2]}")
     if pulp.LpStatus[solver_status_2] != "Optimal":
-        print(f"[Optimization Error]: Stage 2 could not find an optimal solution.")
+        log(f"❌ [Optimization Error]: Stage 2 could not find an optimal solution.")
         return None
 
-    # NOTE ON MULTIPLE EQUIVALENT OPTIMA:
-    # If there are combinations of start years across different plants that yield the exact same Max CO2 Capture
-    # and the exact same Lowest Capture Cost, the MILP solver may return ANY of those equivalent solutions.
-    # The current objective function does NOT strictly prefer the earliest possible connection year
-    # among optimal solutions. 
-    #
-    # TIE-BREAKER FUTURE CONCEPT (To be discussed with business):
-    # To intentionally force the model to prefer an earlier start when costs and volumes are equal, 
-    # we could subtract a small deterministic penalty parameter in the Stage 2 objective function.
-    # For instance: 
-    # total_cost_expr_2 += pulp.lpSum(start_decision_2[(i, t)] * t * PENALTY_FACTOR ...)
+    # NOTE: A tie-breaker penalty of 1 Euro per year of delay is applied in Stage 2
+    # to ensure the model prefers the earliest possible start year among equivalent optima.
 
     # Return solution
-    print("[Success]: Both stages completed successfully.")
+    log("✅ [Success]: Both stages completed successfully.")
     solution = {}
     for pt in model_data.allowed_starts:
         solution[pt] = pulp.value(start_decision_2[pt])

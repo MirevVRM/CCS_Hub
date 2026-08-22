@@ -122,7 +122,7 @@ if 'run_results' not in st.session_state:
 with st.sidebar:
     st.title("📂 Scenario Management")
     
-    if st.button("➕ Create New Scenario", use_container_width=True):
+    if st.button("🔄 Create New Scenario", width="stretch"):
         create_new_scenario()
         st.session_state.run_results = None
         st.success("Started a new empty scenario.")
@@ -224,44 +224,31 @@ with tab_sys:
 # ----------------- Tab 2: Plants Configuration -----------------
 with tab_plants:
     st.header("CO₂ Sources (Plants)")
-    st.markdown("Add, remove, or edit plants below. The `max_co2_mt` column is auto-calculated based on `co2_flow_mtpy * remaining_life_y`.")
+    st.markdown("View loaded plants below. To modify the data, please edit your Excel/CSV file and re-upload it in the 'Configuration' tab.")
 
-    # Configure columns for data editor
+    # Configure columns for data display
     column_config = {
-        "id": st.column_config.NumberColumn("Plant ID", required=True, format="%d"),
-        "name": st.column_config.TextColumn("Plant Name", required=True),
-        "co2_flow_mtpy": st.column_config.NumberColumn("Gen. CO₂ Flow (Mt/y)", required=True, format="%.3f"),
-        "capture_cost_euro_per_t": st.column_config.NumberColumn("Capture Cost (€/t)", required=True, format="%.2f"),
-        "remaining_life_y": st.column_config.NumberColumn("Remaining Life (y)", required=True, format="%d"),
-        "max_co2_mt": st.column_config.NumberColumn("Max Gen. CO₂ (Mt)  [Auto]", disabled=True, format="%.3f")
+        "id": st.column_config.NumberColumn("Plant ID", format="%d"),
+        "name": st.column_config.TextColumn("Plant Name"),
+        "co2_flow_mtpy": st.column_config.NumberColumn("Gen. CO₂ Flow (Mt/y)", format="%.3f"),
+        "capture_cost_euro_per_t": st.column_config.NumberColumn("Capture Cost (€/t)", format="%.2f"),
+        "remaining_life_y": st.column_config.NumberColumn("Remaining Life (y)", format="%d"),
+        "max_co2_mt": st.column_config.NumberColumn("Max Gen. CO₂ (Mt)  [Auto]", format="%.3f")
     }
 
-    # Edited dataframe
-    edited_df = st.data_editor(
+    # Display dataframe (Read-Only)
+    st.dataframe(
         st.session_state.plants_df,
         column_config=column_config,
-        num_rows="dynamic",
-        use_container_width=True,
-        key="plant_editor"
+        width="stretch",
+        hide_index=True
     )
-
-    # Auto-calculate max_co2_mt on the fly
-    if not edited_df.empty:
-        # Fill NaNs with defaults to avoid computation errors while user is typing
-        edited_df['co2_flow_mtpy'] = pd.to_numeric(edited_df['co2_flow_mtpy'], errors='coerce').fillna(0)
-        edited_df['remaining_life_y'] = pd.to_numeric(edited_df['remaining_life_y'], errors='coerce').fillna(0)
-        
-        # Calculate
-        edited_df['max_co2_mt'] = edited_df['co2_flow_mtpy'] * edited_df['remaining_life_y']
-        
-        # Save back to state
-        st.session_state.plants_df = edited_df
 
 # ----------------- Tab 3: Optimization & Results -----------------
 with tab_opt:
     st.header("Optimization Engine")
     
-    if st.button("🚀 Run Two-Stage Optimization", type="primary", use_container_width=True):
+    if st.button("🚀 Run Two-Stage Optimization", type="primary", width="stretch"):
         st.session_state.run_results = None # Clear previous
         
         # 1. Convert state back to dataclasses
@@ -302,8 +289,18 @@ with tab_opt:
                 st.stop()
                 
             # 3. Solve Phase 1 & 2
-            with st.spinner("Running Optimization Stages..."):
-                solution = build_and_solve_optimizations(model_data)
+            with st.status("Running Optimization Engine...", expanded=True) as status:
+                def ui_log(msg: str):
+                    status.write(msg)
+                    if "⚙️" in msg or "✅" in msg or "❌" in msg:
+                        status.update(label=msg)
+                
+                solution = build_and_solve_optimizations(model_data, log_callback=ui_log)
+                
+                if solution is not None:
+                    status.update(label="✅ Optimization Complete!", state="complete", expanded=False)
+                else:
+                    status.update(label="❌ Optimization Failed", state="error", expanded=True)
                 
             # 4. Handle Result
             if solution is None:
@@ -482,10 +479,10 @@ with tab_opt:
 
             col_c1, col_c2 = st.columns(2)
             with col_c1:
-                st.altair_chart(chart_co2_ui, use_container_width=True)
+                st.altair_chart(chart_co2_ui, width="stretch")
                 render_download_button(chart_co2_export, "co2_share.svg", "dl_co2")
             with col_c2:
-                st.altair_chart(chart_cost_ui, use_container_width=True)
+                st.altair_chart(chart_cost_ui, width="stretch")
                 render_download_button(chart_cost_export, "cost_share.svg", "dl_cost")
                 
         st.divider()
@@ -498,12 +495,12 @@ with tab_opt:
             
             # Reformat slightly for better display
             display_p_df = p_df[['plant_id', 'plant_name', 'selected', 'start_calendar_year', 'active_years', 'cumulative_captured_co2_mt', 'total_capture_cost_euro']].copy()
-            st.dataframe(display_p_df, use_container_width=True)
+            st.dataframe(display_p_df, width="stretch")
             
         with col_res2:
             st.subheader("Hub Load by Year (Summary)")
             display_y_df = res["yearly_expanded_df"][['calendar_year', 'hub_load_mtpy', 'free_capacity_mtpy']].copy()
-            st.dataframe(display_y_df, use_container_width=True)
+            st.dataframe(display_y_df, width="stretch")
             
         st.divider()
         
@@ -585,7 +582,7 @@ with tab_analytics:
                 title="Hub Load Contributions by Plant (Stacked)", width=900, height=450
             ), force_black=True)
             
-            st.altair_chart(chart_hub_ui, use_container_width=True)
+            st.altair_chart(chart_hub_ui, width="stretch")
             render_download_button(chart_hub_export, "hub_load.svg", "dl_hub")
             
         with col_g2:
@@ -646,14 +643,14 @@ with tab_analytics:
                 title="Cumulative Storage Used vs. Capacity", width=900, height=450
             ), force_black=True)
             
-            st.altair_chart(chart_area_ui, use_container_width=True)
+            st.altair_chart(chart_area_ui, width="stretch")
             render_download_button(chart_area_export, "cumulative_storage.svg", "dl_area")
 
         st.divider()
 
         # --- TABLES SECTION ---
         st.subheader("Yearly Pipeline Dynamics")
-        st.dataframe(ye_df, use_container_width=True, hide_index=True)
+        st.dataframe(ye_df, width="stretch", hide_index=True)
         
         st.divider()
         
@@ -685,7 +682,7 @@ with tab_analytics:
         if not show_inactive:
             filtered_py_df = filtered_py_df[filtered_py_df["active_in_year"] == True]
             
-        st.dataframe(filtered_py_df, use_container_width=True, hide_index=True)
+        st.dataframe(filtered_py_df, width="stretch", hide_index=True)
 
 # ----------------- Tab 5: Decision Explanations -----------------
 with tab_explain:

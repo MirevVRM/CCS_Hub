@@ -47,7 +47,12 @@ def validate_input_data(plants: List[Plant], sys: SystemParameters):
     if not (0 < sys.capture_efficiency <= 1):
         raise ValueError("capture_efficiency must be between 0 and 1")
 
+    plant_ids = set()
     for p in plants:
+        if p.id in plant_ids:
+            raise ValueError(f"Duplicate Plant ID found: {p.id}. Each plant must have a unique ID.")
+        plant_ids.add(p.id)
+        
         if p.co2_flow_mtpy <= 0:
             raise ValueError(f"Plant {p.id}: co2_flow_mtpy must be > 0")
         if p.capture_cost_euro_per_t <= 0:
