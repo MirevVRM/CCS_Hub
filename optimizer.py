@@ -4,6 +4,7 @@ import itertools
 import math
 import os
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
@@ -1141,6 +1142,32 @@ def _solution_invariant_error(
     return violations[0][0] if violations else None
 
 
+def _echo_progress(message: str) -> None:
+    """Print a progress line without letting console encoding break a solve.
+
+    Messages contain Unicode (``CO₂``, user plant names). A redirected stdout
+    on Windows often uses a legacy code page such as cp1251, where a plain
+    ``print`` raises ``UnicodeEncodeError``. Unrepresentable characters are
+    escaped for the console only; callers still receive the original text.
+    """
+
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        print(message, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = message.encode(encoding, errors="backslashreplace").decode(encoding)
+        try:
+            print(safe, file=stream)
+        except (OSError, ValueError):
+            pass
+    except (OSError, ValueError):
+        # A closed or detached console must not abort the optimization.
+        pass
+
+
 def solve_optimization(
     model_data: ModelData,
     log_callback: Optional[Callable[[str], None]] = None,
@@ -1165,7 +1192,7 @@ def solve_optimization(
     def log(message: str) -> None:
         if log_callback:
             log_callback(message)
-        print(message)
+        _echo_progress(message)
 
     def run_solver(
         problem: pulp.LpProblem,
