@@ -212,6 +212,7 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
         residual_co2_mtpy[plant.id] = residual
 
         reasons: set[str] = set()
+        plant_has_start = False
         if captured_decimal > annual_capacity_decimal:
             reasons.add("annual hub capacity")
             presolve_reasons[plant.id] = sorted(reasons)
@@ -250,6 +251,7 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
                 continue
 
             decision = (plant.id, year_index)
+            plant_has_start = True
             allowed_starts.append(decision)
             active_years_if_started[decision] = active_years
             captured_co2_if_started_mt[decision] = cumulative_captured
@@ -257,7 +259,7 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
             capture_cost_if_started_euro[decision] = capture_cost
             capture_cost_if_started_decimal[decision] = capture_cost_decimal
 
-        if not any(decision[0] == plant.id for decision in allowed_starts):
+        if not plant_has_start:
             presolve_reasons[plant.id] = sorted(reasons or {"no feasible start in horizon"})
 
     if len(allowed_starts) > MAX_DECISION_VARIABLES:
@@ -332,6 +334,16 @@ def format_presolve_reasons(model_data: ModelData) -> str:
         reason_text = ", ".join(model_data.presolve_reasons[plant_id])
         details.append(f"[{plant_id}] {names.get(plant_id, 'Plant')}: {reason_text}")
     return conclusion + " " + "; ".join(details)
+
+
+def _linear_expression(terms: Iterable[Tuple[pulp.LpVariable, float]]):
+    """Build ``sum(coefficient * variable)`` directly from (variable, coefficient).
+
+    ``lpSum(var * coef ...)`` creates and merges one temporary expression per
+    term; with up to 100,000 decisions and one exact row per year and digit,
+    that dominated model construction time. Keys must be unique.
+    """
+    return pulp.LpAffineExpression(list(terms))
 
 
 def _decision_variables(model_data: ModelData, suffix: str):
@@ -535,8 +547,8 @@ def _add_capture_digit_constraints(
             upBound=carry_out_max,
             cat=pulp.LpInteger,
         )
-        left = pulp.lpSum(
-            decisions[key] * coefficient
+        left = _linear_expression(
+            (decisions[key], coefficient)
             for key, coefficient in coefficients.items()
             if coefficient
         )
@@ -645,8 +657,8 @@ def _add_exact_decimal_upper_bound(
             upBound=carry_out_max,
             cat=pulp.LpInteger,
         )
-        left = pulp.lpSum(
-            decisions[key] * coefficient
+        left = _linear_expression(
+            (decisions[key], coefficient)
             for key, coefficient in row_coefficients.items()
             if coefficient
         ) + slack_digit
@@ -861,8 +873,8 @@ def _add_cost_digit_constraints(
             upBound=carry_out_max,
             cat=pulp.LpInteger,
         )
-        left = pulp.lpSum(
-            decisions[key] * coefficient
+        left = _linear_expression(
+            (decisions[key], coefficient)
             for key, coefficient in coefficients.items()
             if coefficient
         )
@@ -881,11 +893,25 @@ def _add_cost_digit_constraints(
 
 
 def _add_core_constraints(problem: pulp.LpProblem, model_data: ModelData, decisions) -> None:
+    # Group decisions in one pass: per-plant and per-year scans of the full
+    # decision list were quadratic and dominated model construction.
+    starts_by_plant: Dict[int, List[Tuple[int, int]]] = {}
+    active_by_year: Dict[int, Dict[Tuple[int, int], Decimal]] = {}
+    for key in model_data.allowed_starts:
+        plant_id, start_index = key
+        starts_by_plant.setdefault(plant_id, []).append(key)
+        annual = model_data.captured_co2_mtpy_decimal[plant_id]
+        for year_index in range(
+            start_index,
+            start_index + model_data.active_years_if_started[key],
+        ):
+            active_by_year.setdefault(year_index, {})[key] = annual
+
     for plant in model_data.plants:
-        plant_starts = [key for key in model_data.allowed_starts if key[0] == plant.id]
+        plant_starts = starts_by_plant.get(plant.id)
         if plant_starts:
             problem += (
-                pulp.lpSum(decisions[key] for key in plant_starts) <= 1,
+                _linear_expression((decisions[key], 1) for key in plant_starts) <= 1,
                 f"SingleStart_P{plant.id}",
             )
 
@@ -898,12 +924,7 @@ def _add_core_constraints(problem: pulp.LpProblem, model_data: ModelData, decisi
     )
 
     for year_index in range(1, model_data.sys.planning_horizon_y + 1):
-        active: Dict[Tuple[int, int], Decimal] = {}
-        for key in model_data.allowed_starts:
-            plant_id, start_index = key
-            active_years = model_data.active_years_if_started[key]
-            if start_index <= year_index <= start_index + active_years - 1:
-                active[key] = model_data.captured_co2_mtpy_decimal[plant_id]
+        active = active_by_year.get(year_index)
         if active:
             _add_exact_decimal_upper_bound(
                 problem,
@@ -1330,6 +1351,17 @@ def solve_optimization(
                     "cut and re-solving."
                 )
 
+    def deadline_reached() -> bool:
+        """Refresh the shared deadline flag before building the next stage.
+
+        Model construction is not interruptible, so a stage is not built at
+        all once the workflow budget is spent.
+        """
+        nonlocal deadline_exhausted
+        if monotonic() >= workflow_deadline:
+            deadline_exhausted = True
+        return deadline_exhausted
+
     def finish(
         status: OptimizationStatus,
         *,
@@ -1401,7 +1433,7 @@ def solve_optimization(
                 f"The incumbent of {pass_name} failed exact verification; "
                 f"{fallback_name} is returned, but minimum cost was not proven."
             )
-        elif deadline_exhausted and termination.status == OptimizationStatus.NO_SOLUTION:
+        elif deadline_exhausted:
             message = (
                 f"Overall solver time budget was exhausted during {pass_name}; "
                 f"{fallback_name} is returned, but minimum cost was not proven."
@@ -1532,10 +1564,23 @@ def solve_optimization(
                         "capture_enumeration_choices": exact_stage1_choice_count,
                     },
                 )
-        return finish(
-            termination1.status,
-            diagnostics=_termination_diagnostics(termination1, 1),
-        )
+        diagnostics = _termination_diagnostics(termination1, 1)
+        status = termination1.status
+        if status in {OptimizationStatus.INFEASIBLE, OptimizationStatus.UNBOUNDED}:
+            # A time-limited CBC run proves nothing about this always
+            # feasible model; report the timeout instead.
+            status = OptimizationStatus.NO_SOLUTION
+            diagnostics.update(
+                {
+                    "message": (
+                        "Overall solver time budget was exhausted before Stage 1 "
+                        "found a verified incumbent."
+                    ),
+                    "solver_status": status.value,
+                    "solver_reported_status": termination1.status.value,
+                }
+            )
+        return finish(status, diagnostics=diagnostics)
     if capture_enumerated and termination1.status == OptimizationStatus.SOLVER_ERROR:
         return finish(
             termination1.status,
@@ -1651,6 +1696,23 @@ def solve_optimization(
         elif termination1.status in {
             OptimizationStatus.INFEASIBLE,
             OptimizationStatus.UNBOUNDED,
+        } and deadline_exhausted:
+            # CBC stopped by a tiny time limit can label the run
+            # "Infeasible" without proving anything: report the timeout.
+            diagnostics.update(
+                {
+                    "message": (
+                        "Overall solver time budget was exhausted before Stage 1 "
+                        "found a verified incumbent."
+                    ),
+                    "solver_status": OptimizationStatus.NO_SOLUTION.value,
+                    "solver_reported_status": termination1.status.value,
+                }
+            )
+            return finish(OptimizationStatus.NO_SOLUTION, diagnostics=diagnostics)
+        elif termination1.status in {
+            OptimizationStatus.INFEASIBLE,
+            OptimizationStatus.UNBOUNDED,
         }:
             # Every plant is optional and every binary is bounded, so the
             # empty schedule is feasible and the objective is finite. Such a
@@ -1712,7 +1774,7 @@ def solve_optimization(
         # fixing the GCD-reduced Stage 1 integer digits. Keep the historical
         # diagnostic counter inclusive of this target constraint.
         lexicographic_target_cut_count += 1
-    if deadline_exhausted:
+    if deadline_reached():
         return deadline_fallback(
             stage1_solution,
             stage=2,
@@ -1810,7 +1872,7 @@ def solve_optimization(
                 },
             )
         stage2_fallback_solution = coarse_solution
-        if deadline_exhausted:
+        if deadline_reached():
             return deadline_fallback(
                 coarse_solution,
                 stage=2,
@@ -1997,7 +2059,7 @@ def solve_optimization(
                 "stage2_capture_mt": stage2_capture,
             },
         )
-    if deadline_exhausted:
+    if deadline_reached():
         return deadline_fallback(
             stage2_solution,
             stage=3,
