@@ -1,0 +1,74 @@
+{
+  "defect_id": "CCS-COMB-007",
+  "title": "Exact Decimal Stage 1 enumeration does not stop at the shared monotonic deadline",
+  "system": {
+    "planning_horizon_y": 99,
+    "start_year": 2025,
+    "annual_hub_capacity_mtpy": 10.0,
+    "cumulative_storage_capacity_mt": 1000.0,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0
+  },
+  "plants": [
+    {
+      "id": 1,
+      "name": "P1",
+      "co2_flow_mtpy": 1.000000001,
+      "capture_cost_euro_per_t": 10.0,
+      "remaining_life_y": 99,
+      "max_co2_mt": 99.000000099
+    },
+    {
+      "id": 2,
+      "name": "P2",
+      "co2_flow_mtpy": 1.000000003,
+      "capture_cost_euro_per_t": 20.0,
+      "remaining_life_y": 99,
+      "max_co2_mt": 99.000000297
+    }
+  ],
+  "schedule_choice_count": 10000,
+  "public_api_reproduction": {
+    "solver_time_limit_seconds": 0.4,
+    "runs": [
+      {
+        "elapsed_seconds": 0.752,
+        "status": "feasible_not_proven_optimal",
+        "solver_calls": 1,
+        "capture_conditioning": "exact_decimal_enumeration",
+        "deadline_exhausted": true
+      },
+      {
+        "elapsed_seconds": 0.754,
+        "status": "feasible_not_proven_optimal",
+        "solver_calls": 1,
+        "capture_conditioning": "exact_decimal_enumeration",
+        "deadline_exhausted": true
+      },
+      {
+        "elapsed_seconds": 0.730,
+        "status": "feasible_not_proven_optimal",
+        "solver_calls": 1,
+        "capture_conditioning": "exact_decimal_enumeration",
+        "deadline_exhausted": true
+      }
+    ]
+  },
+  "controlled_public_api_reproduction": {
+    "description": "CBC is replaced by an immediate controlled Optimal result so process startup cannot explain the overrun",
+    "solver_time_limit_seconds": 0.1,
+    "elapsed_seconds": 0.625,
+    "status": "feasible_not_proven_optimal",
+    "solver_calls": 1,
+    "deadline_exhausted": true
+  },
+  "direct_enumerator_reproduction": {
+    "deadline_seconds": 0.001,
+    "elapsed_seconds": 0.578,
+    "completed_before_deadline": false
+  },
+  "expected": "The enumeration loop checks monotonic time during iteration and stops close to the shared deadline while returning an unproven feasible status.",
+  "actual": "The loop enumerates all 10000 schedules and checks the deadline only after the complete product has been consumed.",
+  "mathematical_result_impact": "No false optimal was observed; returned status remains conservative.",
+  "independent_evidence": "audit_evidence/ccs_comb_005_006_reaudit_checks.py"
+}

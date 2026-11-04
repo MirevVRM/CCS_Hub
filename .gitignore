@@ -1,0 +1,17 @@
+# Local Python environments are recreated from requirements.txt.
+venv/
+.venv/
+env/
+
+# Python caches and test artifacts.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local tools and generated runtime output.
+.idea/
+results.json
+*.results.json
+*.tmp

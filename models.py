@@ -45,6 +45,8 @@ class YearlyOptResult:
 class SystemSummaryResult:
     total_captured_co2_mt: float
     total_capture_cost_euro: float
-    average_capture_cost_euro_per_t: float
+    average_capture_cost_euro_per_t: Optional[float]
     storage_used_mt: float
     storage_remaining_mt: float
+    optimization_status: str = "optimal"
+    optimization_message: Optional[str] = None

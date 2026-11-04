@@ -8,15 +8,15 @@ This tool is designed to help engineers, analysts, and technical leads determine
 
 ## 🚀 Quick Start
 
-If you already have Python 3.9+ installed, complete just three steps to get started:
+If you already have Python 3.10+ installed, complete just three steps to get started:
 
-**1. Open a terminal in your project folder (`project_name`).**
+**1. Open a terminal in your project folder (`case_one`).**
 
 **2. Set up the environment and install dependencies:**
 ```bash
-python -m venv venv
-.\venv\Scripts\activate
-pip install -r requirements.txt
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
 **3. Launch the visual interface:**
@@ -34,23 +34,23 @@ If you need a detailed installation guide:
 
 ### 1. System Requirements
 - Operating System: Windows, macOS, or Linux.
-- Installed **Python version 3.9** (or newer). If Python is not installed, download it from the [official website](https://www.python.org/downloads/). *Make sure to check the "Add Python to PATH" box during installation.*
+- Installed **Python version 3.10** (or newer). If Python is not installed, download it from the [official website](https://www.python.org/downloads/). *Make sure to check the "Add Python to PATH" box during installation.*
 
 ### 2. Step-by-Step Installation
-Open a built-in terminal (e.g., in VS Code, PyCharm, or a standard Windows PowerShell console), navigate to the `project_name` project folder, and run the following commands one by one:
+Open a built-in terminal (e.g., in VS Code, PyCharm, or a standard Windows PowerShell console), navigate to the `case_one` project folder, and run the following commands one by one:
 
 1. **Create a virtual environment** (this is an isolated environment for the program to prevent conflicts with your operating system):
    ```bash
-   python -m venv venv
+   python -m venv .venv
    ```
 2. **Activate the virtual environment:** 
    ```bash
-   .\venv\Scripts\activate
+   .\.venv\Scripts\Activate.ps1
    ```
    *(You should see the `(venv)` prefix in your command prompt before entering further commands).*
 3. **Install all required libraries:**
    ```bash
-   pip install -r requirements.txt
+   python -m pip install -r requirements.txt
    ```
 
 The application is now completely ready for use.
@@ -78,7 +78,7 @@ The command will start a local web server and automatically open the page `http:
 
 ## 📁 Data Preparation
 
-Although you can enter plant information manually directly in the interface, for practical scenarios it is much more convenient to upload prepared files via the left sidebar (**Scenario Management**).
+Plant rows are loaded from prepared files via the left sidebar (**Scenario Management**) and are read-only in the interface.
 
 There are three upload formats available, each with its own specific purpose:
 
@@ -98,14 +98,14 @@ The template consists of two sheets:
 - Use the `"Download JSON Scenario"` button in the left panel to export your work, and then restore it at any time by uploading it again.
 
 ### ⏳ How to interpret "Remaining Lifetime" (`Remaining Life`)?
-An important detail when populating the `Remaining Life` parameter for a plant is how it is measured.
+An important detail when populating the `Remaining Life` parameter for a plant is how it is measured. `Capture Efficiency` is entered as a fraction greater than 0 and no greater than 1 (for example, `0.9` means 90%).
 
 > **Example:** 
-> Your total planning horizon is 25 years (from 2025 to 2050). 
+> Your total planning horizon is 25 years (from 2025 to 2049 inclusive). 
 > Suppose the physical remaining lifetime of the "Cement #1" plant is **15 years** — the counting of this period always starts strictly from the *start of the planning horizon* (from 2025). 
 > 
 > If the optimization model decides to apply a CO₂ capture retrofit to the plant and connect it to the pipeline immediately in 2025, it will remain active in the CCS network for the full 15 years.
-> However, if the system decides to delay connecting this plant by 5 years (until 2030), it will only be able to remain active in the CCS network for **$15 - 5 = 10$ years**, since its physical operational life will expire at the exact same time (by 2040).
+> However, if the system decides to delay connecting this plant by 5 years (until 2030), it will only be able to remain active in the CCS network for **$15 - 5 = 10$ years**, because the lifetime is still counted from 2025.
 
 ---
 
@@ -118,17 +118,17 @@ The central part of the application is divided into five main tabs.
 *A special parameter here is "Minimum Connection Time" (minimum connection duration) — this is a strict minimum operational requirement. A plant will not undergo a CO₂ capture retrofit and be connected at all if the system is unable to keep it in the pipeline for at least the specified number of years.*
 
 ### Tab 2: 🏭 Plants Configuration
-**What you do here:** Manage your source portfolio directly in the browser. You can add new rows, edit names, emission volumes, and costs. The table will automatically calculate the absolute maximum emissions of a plant over its entire remaining lifetime.
+**What you do here:** Review the source portfolio loaded from JSON, Excel, or CSV. The table is read-only. To add, remove, or edit plants, change the source file and upload it again.
 
 ### Tab 3: 🚀 Optimization Summary
 **What you do here:** Launch the calculation process!
-1. Click the large **Run Two-Stage Optimization** button.
-2. The optimization model (using mixed-integer linear programming (MILP)) will evaluate feasible retrofit schedules and provide the optimal connection schedule.
+1. Click the large **Run Lexicographic Optimization** button.
+2. The optimization model (using mixed-integer linear programming (MILP)) will evaluate feasible retrofit schedules. One 60-second time budget is shared by the complete multi-stage optimization, not restarted for each internal solver call. A green completion means all optimization stages were proven optimal. A warning means a feasible schedule is available but the overall solver time budget was reached before full lexicographic optimality was proven; this status is also preserved in exports.
 3. **How to interpret the results:** Here you will see the main business metrics: total captured CO₂ volume and the total system cost in €. If `Total Captured CO₂` is less than the sum generated by the entire source portfolio, it means some sources did not fit within the constraints of the annual hub capacity or cumulative storage capacity. Below, you will see two charts showing the share of each plant in the total volume and total costs.
 
 ### Tab 4: 📊 Detailed Analytics
 **What you do here:** Graphically analyze the system's dynamics over the years:
-- Left (Hub Load Contributions): A stacked bar chart showing which plants were filling the pipeline in each specific year, and whether you hit the annual limit (the red dashed line representing annual hub capacity).
+- Left (Hub Load Contributions): A stacked bar chart showing which plants were filling the pipeline in each specific year, including explicit zero-load years across the full model horizon, and whether you hit the annual limit (the red dashed line representing annual hub capacity).
 - Right (Cumulative Storage): A line chart showing the rate at which the cumulative storage capacity is being used. You will clearly see the year when the cumulative storage capacity is definitively exhausted.
 
 ### Tab 5: 💡 Decision Explanations
@@ -156,13 +156,13 @@ The following download formats are available:
 **Cause:** The program cannot recognize the columns. The column names (Headers) in your file must strictly match the English names expected by the system (e.g., `co2_flow_mtpy`).
 👉 **Fix:** Use the `"Download Excel Template"` button in the left panel of the interface, and copy your data into the downloaded template, keeping the original English headers.
 
-### 2. The calculation button throws a red error: "No valid connection options found"
-**Cause:** This is a logical (not programmatic) situation. It means your system constraints (annual hub capacity, cumulative storage capacity, or minimum connection duration) are too strict. Not a single plant from your source portfolio can physically be connected while satisfying all your constraints simultaneously.
-👉 **Fix:** Go to Tab 1. Try increasing the pipeline/storage capacity or lowering the "Minimum Connection Time (years)" requirement — then run the calculation again.
+### 2. The result shows zero capture and no connections
+A validated portfolio can have no feasible connection years. The calculation succeeds with status `no_allowed_starts` and produces the yearly zero-load schedule. Operating plants still generate CO₂ in this scenario. Total capture cost is zero. Average cost per captured tonne is undefined and appears as N/A in the interface and null in JSON.
+Open **Decision Explanations** for the overall conclusion and the constraints encountered for each plant. You can export this result and compare it with another scenario.
 
 ### 3. Terminal error "streamlit is not recognized..."
 **Cause:** The Windows system does not recognize the Streamlit command because you have not activated the virtual environment.
-👉 **Fix:** Before calling Streamlit, type `.\venv\Scripts\activate` into the terminal. Ensure the `(venv)` marker appears on the left in the command prompt.
+👉 **Fix:** Before launching the app, type `.\.venv\Scripts\Activate.ps1` and then use `python -m streamlit run app.py`. Ensure the environment marker appears in the prompt.
 
 ### 4. Why is plant B selected instead of plant A, even though plant A is cheaper per ton?
 **Cause:** The logic of the optimization model (MILP) is designed as follows: first, it **maximizes the volume** (CO₂), and only then does it minimize the costs (Cost). If plant B emits a massive volume of CO₂ (better utilizing the pipeline's annual hub capacity), the program will prefer it over plant A—even if it is slightly more expensive per ton—to ensure the total captured CO₂ volume is as high as possible.

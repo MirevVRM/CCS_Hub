@@ -1,0 +1,54 @@
+{
+  "defect_id": "CCS-COMB-006",
+  "title": "Digitwise Stage 1 reports infeasible although both the null schedule and a positive optimum are feasible",
+  "system": {
+    "planning_horizon_y": 3,
+    "start_year": 2025,
+    "annual_hub_capacity_mtpy": 3000.0000002,
+    "cumulative_storage_capacity_mt": 4000.0000002,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0
+  },
+  "plants": [
+    {
+      "id": 1,
+      "name": "Long",
+      "co2_flow_mtpy": 1000.000000064,
+      "capture_cost_euro_per_t": 4.0,
+      "remaining_life_y": 3,
+      "max_co2_mt": 3000.000000192
+    },
+    {
+      "id": 2,
+      "name": "Short",
+      "co2_flow_mtpy": 1000.000000053,
+      "capture_cost_euro_per_t": 29.0,
+      "remaining_life_y": 1,
+      "max_co2_mt": 1000.000000053
+    }
+  ],
+  "manual_reasoning": {
+    "null_schedule": "feasible by construction because all connection decisions are optional",
+    "long_start_2025_annual_load_mtpy": "1000.000000064",
+    "long_start_2025_total_capture_mt": "3000.000000192",
+    "capacity_margin_mtpy": "2000.000000136",
+    "storage_margin_mt": "1000.000000008",
+    "long_plus_short_total_mt": "4000.000000245",
+    "long_plus_short_storage_excess_mt": "0.000000045"
+  },
+  "expected": {
+    "status": "optimal",
+    "selected_start": [1, 1],
+    "total_captured_co2_mt": "3000.000000192",
+    "total_capture_cost_euro": "12000000000.768"
+  },
+  "actual": {
+    "status": "infeasible",
+    "solution": null,
+    "solver_calls": 1,
+    "capture_integer_unit_mt": "1e-9",
+    "digitwise_selected": true
+  },
+  "repeatability": "3/3 failures in both input orders",
+  "independent_oracle": "Exhaustive Decimal enumeration; production optimizer is not used to compute expected values"
+}

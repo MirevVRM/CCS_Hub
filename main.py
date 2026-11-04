@@ -1,90 +1,148 @@
+from __future__ import annotations
+
+import argparse
 import sys
-from data_io import load_data_from_json, load_scenario_from_excel, validate_input_data, print_results, save_results_to_json
-from optimizer import prepare_model_data, build_and_solve_optimizations, generate_results
-from explainer import generate_explanations
+from pathlib import Path
 
-def main():
-    if len(sys.argv) > 1:
-        file_path = sys.argv[1]
-    else:
-        file_path = "test_scenario.json"
-        
-    print(f"Loading data from {file_path}...")
+from analytics import build_result_analytics
+from data_io import (
+    load_data_from_json,
+    load_scenario_from_excel,
+    print_results,
+    save_results_to_json,
+)
+from optimizer import (
+    OptimizationStatus,
+    generate_results,
+    prepare_model_data,
+    solve_optimization,
+)
+from validation import validate_input_data
+
+
+EXIT_INPUT_ERROR = 2
+EXIT_VALIDATION_ERROR = 3
+EXIT_OPTIMIZATION_ERROR = 4
+EXIT_OUTPUT_ERROR = 5
+EXIT_FEASIBLE_NOT_PROVEN = 6
+
+
+def configure_cli_streams() -> None:
+    """Keep valid Unicode data from crashing a limited-codepage console."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                # Closed/replaced streams are left to their embedding host.
+                continue
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    project_root = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description="Optimize a CCS Hub scenario.")
+    parser.add_argument(
+        "input",
+        nargs="?",
+        default=str(project_root / "cases" / "test_scenario.json"),
+        help="Scenario file (.json or .xlsx).",
+    )
+    parser.add_argument(
+        "--output",
+        default="results.json",
+        help="Destination JSON file (default: results.json).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow replacing an existing output file.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_argument_parser().parse_args(argv)
+    input_path = Path(args.input)
+    output_path = Path(args.output)
+
+    print(f"Loading data from {input_path}...")
     try:
-        if file_path.endswith('.xlsx'):
-            plants, sys_params = load_scenario_from_excel(file_path)
+        if input_path.suffix.lower() == ".xlsx":
+            plants, system = load_scenario_from_excel(input_path)
+        elif input_path.suffix.lower() == ".json":
+            plants, system = load_data_from_json(str(input_path))
         else:
-            plants, sys_params = load_data_from_json(file_path)
-    except FileNotFoundError:
-        print(f"Error: File {file_path} not found.")
-        return
-    except Exception as e:
-        print(f"Error reading file: {e}")
-        return
+            print("Input error: supported scenario formats are .json and .xlsx.", file=sys.stderr)
+            return EXIT_INPUT_ERROR
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"Input error: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
 
     try:
-        validate_input_data(plants, sys_params)
-    except Exception as e:
-        print(f"Data validation failed: {e}")
-        return
+        validate_input_data(plants, system)
+        model_data = prepare_model_data(plants, system)
+    except ValueError as exc:
+        print(f"Data validation failed: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION_ERROR
 
-    print("Data validated successfully. Preparing model data...")
-    model_data = prepare_model_data(plants, sys_params)
+    print("Data validated successfully. Executing optimization stages...")
+    outcome = solve_optimization(model_data)
+    if not outcome.has_feasible_solution:
+        detail = outcome.diagnostics.get("message") or outcome.diagnostics.get("pulp_status")
+        print(
+            f"Optimization failed with status '{outcome.status.value}': {detail or 'no solution'}",
+            file=sys.stderr,
+        )
+        return EXIT_OPTIMIZATION_ERROR
 
-    if not model_data.allowed_starts:
-        print("No valid connection options (minimum connection time or capacity failures). Exiting.")
-        return
+    outcome_message = outcome.diagnostics.get("message")
+    plant_results, yearly_results, summary = generate_results(
+        model_data,
+        outcome.solution,
+        optimization_status=outcome.status,
+        optimization_message=str(outcome_message) if outcome_message else None,
+    )
+    _, _, _, plant_year_df, yearly_df, explanations = build_result_analytics(
+        model_data,
+        plant_results,
+        yearly_results,
+        summary,
+    )
 
-    print("Executing Optimization Stages...")
-    solution = build_and_solve_optimizations(model_data)
+    try:
+        save_results_to_json(
+            plant_results,
+            yearly_results,
+            summary,
+            plant_year_df,
+            yearly_df,
+            explanations,
+            str(output_path),
+            overwrite=args.force,
+        )
+    except FileExistsError:
+        print(
+            f"Output error: {output_path} already exists. Use --force or choose --output.",
+            file=sys.stderr,
+        )
+        return EXIT_OUTPUT_ERROR
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"Output error: {exc}", file=sys.stderr)
+        return EXIT_OUTPUT_ERROR
 
-    if solution is None:
-        print("\nOptimization could not find a feasible solution.")
-        print("This could be due to too restrictive constraints (e.g., storage capacity is too low, or minimum connection time cannot be satisfied with the limits).")
-        return
-
-    # Extract results
-    plant_results, yearly_results, summary = generate_results(model_data, solution)
-    
-    # Save results to JSON
-    output_filename = "results.json"
-    print(f"\nSaving results to {output_filename}...")
-    
-    import pandas as pd
-    from dataclasses import asdict
-    # Convert similarly to how we did for Streamlit Analytics
-    y_df = pd.DataFrame([asdict(y) for y in yearly_results])
-    y_df['cumulative_storage_used_mt'] = y_df['hub_load_mtpy'].cumsum()
-    y_df['storage_remaining_mt'] = sys_params.cumulative_storage_capacity_mt - y_df['cumulative_storage_used_mt']
-    flat_data = []
-    for p in plant_results:
-        cum_cap_plant = 0.0
-        for yr in yearly_results:
-            is_active = False
-            contribution = 0.0
-            if p.selected and p.start_calendar_year is not None:
-                if p.start_calendar_year <= yr.calendar_year < (p.start_calendar_year + p.active_years):
-                    is_active = True
-                    contribution = p.annual_captured_co2_mtpy
-                    cum_cap_plant += contribution
-            flat_data.append({
-                "plant_id": p.plant_id, "plant_name": p.plant_name, "calendar_year": yr.calendar_year,
-                "selected": p.selected, "active_in_year": is_active,
-                "generated_co2_mtpy": p.annual_generated_co2_mtpy if is_active else 0.0,
-                "captured_co2_mtpy": p.annual_captured_co2_mtpy if is_active else 0.0,
-                "residual_co2_mtpy": p.annual_residual_co2_mtpy if is_active else 0.0,
-                "contribution_to_hub_load_mtpy": contribution,
-                "cumulative_captured_to_date_by_plant": cum_cap_plant
-            })
-    flat_df = pd.DataFrame(flat_data)
-    
-    # Generate explanations
-    explanations = generate_explanations(plants, plant_results, sys_params, y_df, summary.storage_remaining_mt)
-    
-    save_results_to_json(plant_results, yearly_results, summary, flat_df, y_df, explanations, output_filename)
-    
-    # Print out nicely
+    print(f"Results saved atomically to {output_path}.")
     print_results(plant_results, yearly_results, summary)
+    if outcome.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
+        print(
+            "Optimization warning: a feasible solution was returned, but full "
+            "lexicographic optimality was not proven.",
+            file=sys.stderr,
+        )
+        return EXIT_FEASIBLE_NOT_PROVEN
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    configure_cli_streams()
+    raise SystemExit(main())

@@ -1,0 +1,106 @@
+{
+  "defect_id": "CCS-COMB-004",
+  "severity": "HIGH",
+  "category": [
+    "MODEL",
+    "NUMERICAL",
+    "SOLVER",
+    "LEXICOGRAPHIC_PRIORITY"
+  ],
+  "production_code_modified": false,
+  "scenario": {
+    "planning_horizon_y": 1,
+    "start_year": 2025,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0,
+    "plants": [
+      {
+        "id": 1,
+        "name": "SlightlyHigher",
+        "co2_flow_mtpy": "50000.000000004",
+        "capture_cost_euro_per_t": "20",
+        "remaining_life_y": 1,
+        "max_co2_mt": "50000.000000004"
+      },
+      {
+        "id": 2,
+        "name": "Cheap",
+        "co2_flow_mtpy": "50000",
+        "capture_cost_euro_per_t": "10",
+        "remaining_life_y": 1,
+        "max_co2_mt": "50000"
+      }
+    ],
+    "capacity_variant": {
+      "annual_hub_capacity_mtpy": "100000.000000002",
+      "cumulative_storage_capacity_mt": "100000000"
+    },
+    "storage_variant": {
+      "annual_hub_capacity_mtpy": "1000000",
+      "cumulative_storage_capacity_mt": "100000.000000002"
+    }
+  },
+  "manual_enumeration": [
+    {
+      "selected": [],
+      "capture_mt": "0",
+      "cost_euro": "0",
+      "feasible": true
+    },
+    {
+      "selected": [1],
+      "capture_mt": "50000.000000004",
+      "cost_euro": "1000000000000.080000000",
+      "feasible": true
+    },
+    {
+      "selected": [2],
+      "capture_mt": "50000",
+      "cost_euro": "500000000000",
+      "feasible": true
+    },
+    {
+      "selected": [1, 2],
+      "capture_mt": "100000.000000004",
+      "cost_euro": "1500000000000.080000000",
+      "feasible": false,
+      "reason": "capture exceeds the active capacity or storage limit by 0.000000002 Mt"
+    }
+  ],
+  "expected": {
+    "status": "optimal",
+    "selected": [1],
+    "stage1_capture_mt": "50000.000000004",
+    "stage2_cost_euro": "1000000000000.080000000"
+  },
+  "actual_capacity_variant": {
+    "status": "optimal",
+    "selected": [2],
+    "stage1_optimum_mt": 50000.000000004,
+    "final_capture_mt": 50000.0,
+    "final_cost_euro": 500000000000.0,
+    "co2_tolerance_mt": 5.0000000000004005e-9,
+    "physical_cover_cuts": 1,
+    "lexicographic_target_cuts": 0,
+    "solver_calls": 4,
+    "message": "All three lexicographic stages were proven optimal."
+  },
+  "actual_storage_variant": {
+    "status": "optimal",
+    "selected": [2],
+    "stage1_optimum_mt": 50000.000000004,
+    "final_capture_mt": 50000.0,
+    "final_cost_euro": 500000000000.0,
+    "co2_tolerance_mt": 5.0000000000004005e-9,
+    "physical_cover_cuts": 1,
+    "lexicographic_target_cuts": 0,
+    "solver_calls": 4,
+    "message": "All three lexicographic stages were proven optimal."
+  },
+  "repeatability": {
+    "capacity": "3/3 optimal but mathematically suboptimal",
+    "storage": "3/3 optimal but mathematically suboptimal"
+  },
+  "root_cause": "The exact Stage 1 optimum is 50000.000000004 Mt, but the 0.000000004 Mt shortfall of the cheaper schedule is below the scale-dependent verification tolerance of approximately 0.000000005 Mt. _capture_target_is_preserved and run_solver therefore treat the deficient schedule as target-preserving, add no recovery cut, and report all three stages proven optimal.",
+  "reproducer": "python audit_evidence\\ccs_comb_003_reaudit_checks.py"
+}

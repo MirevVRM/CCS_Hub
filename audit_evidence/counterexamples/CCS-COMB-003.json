@@ -1,0 +1,102 @@
+{
+  "defect_id": "CCS-COMB-003",
+  "severity": "HIGH",
+  "category": [
+    "MODEL",
+    "NUMERICAL",
+    "SOLVER",
+    "STAGE_1_TO_STAGE_2"
+  ],
+  "production_code_modified": false,
+  "scenario": {
+    "planning_horizon_y": 1,
+    "start_year": 2025,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0,
+    "plants": [
+      {
+        "id": 1,
+        "name": "Cheap",
+        "co2_flow_mtpy": "50000",
+        "capture_cost_euro_per_t": "10",
+        "remaining_life_y": 1,
+        "max_co2_mt": "50000"
+      },
+      {
+        "id": 2,
+        "name": "SlightlyHigher",
+        "co2_flow_mtpy": "50000.00000002",
+        "capture_cost_euro_per_t": "20",
+        "remaining_life_y": 1,
+        "max_co2_mt": "50000.00000002"
+      }
+    ],
+    "capacity_variant": {
+      "annual_hub_capacity_mtpy": "100000.00000001",
+      "cumulative_storage_capacity_mt": "100000000"
+    },
+    "storage_variant": {
+      "annual_hub_capacity_mtpy": "1000000",
+      "cumulative_storage_capacity_mt": "100000.00000001"
+    }
+  },
+  "manual_enumeration": [
+    {
+      "selected": [],
+      "capture_mt": "0",
+      "cost_euro": "0",
+      "feasible": true
+    },
+    {
+      "selected": [1],
+      "capture_mt": "50000",
+      "cost_euro": "500000000000",
+      "feasible": true
+    },
+    {
+      "selected": [2],
+      "capture_mt": "50000.00000002",
+      "cost_euro": "1000000000000.40000000",
+      "feasible": true
+    },
+    {
+      "selected": [1, 2],
+      "capture_mt": "100000.00000002",
+      "cost_euro": "1500000000000.40000000",
+      "feasible": false,
+      "reason": "capture exceeds the active capacity or storage limit by 0.00000001 Mt"
+    }
+  ],
+  "expected": {
+    "status": "optimal",
+    "selected": [2],
+    "stage1_capture_mt": "50000.00000002",
+    "stage2_cost_euro": "1000000000000.40000000"
+  },
+  "actual_capacity_variant": {
+    "status": "numerical_error",
+    "solution": null,
+    "stage1_optimum_mt": 50000.00000002,
+    "stage2_capture_mt": 50000.0,
+    "co2_constraint_scale": 10.0,
+    "physical_cover_cuts": 0,
+    "solver_calls": 2,
+    "message": "Stage 2 failed the post-solve capture invariant: 50000 Mt < 50000 Mt"
+  },
+  "actual_storage_variant": {
+    "status": "numerical_error",
+    "solution": null,
+    "stage1_optimum_mt": 50000.00000002,
+    "stage2_capture_mt": 50000.0,
+    "co2_constraint_scale": 10.0,
+    "physical_cover_cuts": 0,
+    "solver_calls": 2,
+    "message": "Stage 2 failed the post-solve capture invariant: 50000 Mt < 50000 Mt"
+  },
+  "repeatability": {
+    "capacity": "3/3 numerical_error",
+    "storage": "3/3 numerical_error"
+  },
+  "root_cause": "The exact Decimal Stage 1 optimum is converted to a CBC row scaled by co2_constraint_scale=10. The 0.00000002 Mt advantage becomes 0.0000002 solver units, below primalTolerance=0.000001. CBC therefore accepts the cheaper lower-capture schedule in Stage 2. Exact post-check detects the loss, but physical cover recovery does not apply because that schedule satisfies capacity and storage.",
+  "reproducer": "python audit_evidence\\ccs_comb_002_reaudit_checks.py"
+}

@@ -1,74 +1,105 @@
 # CCS Hub Optimization Tool (v1.0)
 
 ## Overview
-This project provides an optimization model (Two-Stage MILP) designed to determine the optimal schedule for retrofitting industrial sources with CO₂ capture and connecting them to a central CCS hub. 
 
-The model maximizes the total captured CO₂ volume over a specified planning horizon, and then minimizes the total cumulative capture cost, while strictly complying with constraints on the annual hub capacity, the cumulative storage capacity, and the minimum connection duration.
+The tool schedules industrial CO₂ capture connections to a shared hub. Its optimization priorities are strictly lexicographic:
 
----
+1. maximize captured CO₂;
+2. minimize monetary capture cost without reducing the Stage 1 optimum;
+3. prefer earlier starts only among solutions that preserve both capture and cost.
 
-## I/O Formats
+The model enforces annual hub capacity, cumulative storage capacity, remaining plant life, and minimum connection duration.
 
-### Input Formats (Importing Scenarios)
-**Note on the `Remaining Life` parameter:** Within the optimization model, a source's remaining lifetime is measured strictly from the **start of the planning horizon** (e.g., from 2025), not from the moment the connection is established. For example, if the planning horizon is 25 years and a source's remaining lifetime is `L = 15`, connecting it in year 5 means it will only be able to operate within the CCS network for $15 - 5 = 10$ years.
+## Documentation
 
-- **JSON (`.json`)**: The standard format for storing the full session state. It includes the system parameters and the entire source portfolio with all precalculated limits.
-- **Excel (`.xlsx`)**: The primary and most user-friendly format. The file must consist of two sheets:
-  - `SystemParameters` (Columns: `Parameter`, `Value`)
-  - `Plants` (Columns: `id`, `name`, `co2_flow_mtpy`, `capture_cost_euro_per_t`, `remaining_life_y`)
-- **CSV (`.csv`)**: Supported exclusively for importing your source portfolio (equivalent to the `Plants` sheet). This is convenient for bulk uploading of emission sources. System parameters are not overwritten during this process and can be configured separately in the UI.
+- [User manual](docs/reference/USER_MANUAL.md)
+- [Optimization logic](docs/reference/OPTIMIZATION_LOGIC.md)
+- [Previous audit closure](docs/audit/AUDIT_CLOSURE.md)
+- [CCS-COMB-001 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_001.md)
+- [CCS-COMB-002 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_002.md)
+- [CCS-COMB-003 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_003.md)
+- [CCS-COMB-004 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_004.md)
+- [CCS-COMB-005/006 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_005_006.md)
+- [Complete documentation index](docs/README.md)
 
-### Output Formats (Exporting Results)
-Regardless of the format, the exported results contain detailed analytics combining overall aggregates, annual hub dynamics, and specific decision explanations for each source (Rule-Based Explainer).
-- **JSON (`.json`)**: A complete machine-readable export of all tables and structures packed into a single file.
-- **Excel (`.xlsx`)**: An export to a single Excel file containing 5 sheets:
-  1. `Summary` — System metrics (total cost, volumes, remaining storage).
-  2. `PlantResults` — The selected decision for each source (selection status, cost, start year).
-  3. `YearlyResults` — The hub's dynamics over the years (capacity utilization, available space).
-  4. `PlantYearContributions` — An activity matrix (showing which source contributes in a specific year).
-  5. `DecisionExplanations` — A text-based explanation detailing why a source was assigned a specific feasible start year (or why it was rejected).
-- **CSV ZIP Archive (`.zip`)**: A bundled download of raw `.csv` files (one for each table listed above) packed into a single ZIP archive.
+## Requirements and installation
 
----
+- Python 3.10 or newer;
+- dependencies pinned in `requirements.txt`.
 
-## Web UI Execution
-The project includes a graphical web interface built with Streamlit.
-1. Open a terminal in the project folder.
-2. Activate your virtual environment: `.\venv\Scripts\activate`
-3. Launch the application:
-   ```bash
-   streamlit run app.py
-   ```
-4. The tool will open in your browser (usually at `http://localhost:8501`).
-5. For a quick start, upload the `example_scenario.xlsx` file or download the blank template ("Download Excel Template") via the sidebar. The calculation is triggered by clicking the primary button in the "Optimization Summary" tab.
+Create a local environment after cloning or copying the source. A virtual environment is not a portable project artifact and is intentionally excluded from version control.
 
----
-
-## CLI Execution
-If you wish to run a case study without the graphical interface (headless mode):
-```bash
-python main.py example_scenario.xlsx
-```
-*The `.json` and `.xlsx` formats are supported. The script prints the solution process to the console and saves the final result in the current directory as `results.json`.*
-
----
-
-## Dependencies
-The project expects Python 3.9+ and relies on the frameworks listed in the `requirements.txt` file:
-- `streamlit` (UI framework)
-- `pandas` (Data manipulation and filtering)
-- `pulp` (Mathematical core for mixed-integer linear programming (MILP) with the CBC solver)
-- `altair` (Interactive charts and statistics)
-- `openpyxl` & `xlsxwriter` (Engines for generating and reading Excel files)
-
-To install all dependencies:
-```bash
-pip install -r requirements.txt
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pip check
 ```
 
----
+On macOS/Linux, activate with `source .venv/bin/activate`.
 
-## Known Limitations (v1.0)
-1. **Rule-Based Explainer**: The text explanations (on the *Decision Explanations* tab) are based on rigid heuristics and the metrics of the optimal solution. If a source's start was delayed due to general competition amidst an otherwise unconstrained pipeline, the system classifies it as an "Inferred / Likely tie-breaker", since it does not parse the solver's decision tree directly.
-2. **Input Typing**: When uploading Excel or CSV files, the column headers must strictly match the English variable names (`co2_flow_mtpy`, `capture_cost_euro_per_t`, etc.).
-3. **Equivalent Optima (Tie-Breaker)**: There is currently no penalty for late starts. If a source needs only 10 years to operate within a 25-year planning horizon (and the hub capacity is unconstrained), the CBC solver will select absolutely **any** mathematically feasible start year. This penalty is intentionally disabled within the mathematical core to preserve the intended objective structure of the model.
+## Web UI
+
+```powershell
+python -m streamlit run app.py
+```
+
+Use `cases/example_scenario.xlsx`, another validated JSON/XLSX scenario, or a CSV plant portfolio. Plant rows are read-only in the UI; edit the source file and upload it again. Any effective input change invalidates prior results and disables their export until a new optimization succeeds.
+
+## CLI
+
+The default input is `cases/test_scenario.json`:
+
+```powershell
+python main.py --output results.json
+```
+
+To run another scenario:
+
+```powershell
+python main.py cases/example_scenario.xlsx --output example.results.json
+```
+
+The CLI refuses to replace an existing output unless `--force` is given. Input, validation, optimization, and output failures return distinct non-zero exit codes. Exit code `6` means a feasible result was exported but full lexicographic optimality was not proven. JSON output is written atomically. Console rendering uses a controlled replacement fallback when the active terminal encoding cannot represent a valid Unicode plant name; the original Unicode remains unchanged in inputs and exports. When every plant is excluded during presolve, the CLI exports a zero-capture schedule with status `no_allowed_starts` and exits successfully. The summary and Decision Explanations identify the limiting constraints.
+
+## Input formats
+
+- JSON: complete scenario with `system_parameters` and `plants`.
+- XLSX: `SystemParameters` and `Plants` worksheets.
+- CSV: plant portfolio only; current UI system parameters remain unchanged.
+
+Required plant columns are `id`, `name`, `co2_flow_mtpy`, `capture_cost_euro_per_t`, and `remaining_life_y`. Maximum generated CO₂ is derived as `co2_flow_mtpy × remaining_life_y`; it is not a user-controlled model parameter. A legacy `max_co2_mt` field is type/range checked and normalized to the derived value when an older scenario is loaded.
+
+All integer fields must be exact integers. Booleans, numeric strings, missing values, `NaN`, and infinity are rejected. Real-valued fields must be finite and within the operational bounds shown in the UI. `capture_efficiency` is a fraction greater than 0 and no greater than 1.
+
+## Output formats
+
+- JSON: strict RFC-compatible JSON;
+- XLSX: five worksheets (`Summary`, `PlantResults`, `YearlyResults`, `PlantYearContributions`, and `DecisionExplanations`);
+- CSV ZIP: the same five tables;
+- SVG chart downloads in the UI.
+
+User text is kept unchanged inside the model. At spreadsheet-export boundaries, XLSX strings are forced to text and formula-like CSV values are prefixed with an apostrophe to prevent formula execution.
+
+## Time and CO₂ semantics
+
+- A horizon of 25 years starting in 2025 covers calendar years 2025–2049 inclusive.
+- Remaining life is measured from the first planning year, not from the connection year.
+- A plant emits while it is operating, including years before its CCS connection.
+- Before connection: captured CO₂ is 0 and residual CO₂ equals generated CO₂.
+- During capture: captured CO₂ equals generated flow × capture efficiency; residual CO₂ is the balance.
+- Cost is EUR per captured tonne. Mt-to-tonne conversion uses `1,000,000`.
+
+## Operational guardrails
+
+The validator caps the horizon, plant count, input magnitudes, and binary-decision count to prevent accidental pathological or numerically unsafe models. The minimum accepted positive real input is `1e-9` in its declared unit. A derived annual captured quantity must also be at least `1e-9 Mt/y`, and a decision's derived total cost must be at least `1e-6 EUR`; unsupported combinations are rejected before PuLP/CBC. One 60-second monotonic time budget covers the complete optimization workflow, including every lexicographic, conditioning, and digitwise CBC sub-solve. Each CBC invocation receives only the remaining budget, and no further invocation starts after exhaustion. Process startup, LP serialization, and teardown can add a small wall-clock overrun beyond the configured solver budget. These are operational safeguards, not additional physical CCS assumptions.
+
+Public CO₂ units remain Mt/Mt/y. Validated finite decimals are retained exactly for presolve, objectives, annual capacity, and cumulative storage. Every physical packing row is encoded as bounded base-1000 integer digits with a non-negative slack, so CBC does not receive a boundary-sensitive float inequality. Captured amounts are converted to GCD-reduced positive integer weights. When the complete start-choice space has at most `10,000` schedules, a CBC candidate is independently checked by exhaustive enumeration using the same integer capacity and storage limits as the MILP; larger spaces use exact digitwise Stage 1 from the most-significant base-1000 digit to the least-significant digit. This is a performance boundary between two exact algorithms, not a numerical tolerance. Stage 2 and Stage 3 fix every exact Stage 1 target digit, and the permitted capture shortfall is zero. All enumeration checks and CBC solves share the workflow deadline; an interrupted proof returns at most `feasible_not_proven_optimal`. Monetary costs use the same exact-integer principle, including digitwise minimization when required. Stage 3 fixes the exact minimum cost before applying the start-year tie-break. CBC is still run with `primalTolerance=1e-6`, but that solver setting no longer defines public physical limits or the capture priority. Rounding is presentation-only.
+
+## Model assumptions and limitations
+
+The current formulation assumes constant annual emissions, capture efficiency, and unit cost; immediate full-rate capture after connection; continuous operation until remaining life or the planning horizon ends; one scalar annual hub limit; and one total storage-volume limit. It does not model ramp-up, outages, shutdown/restart, injection-rate dynamics, transport-specific cost, CAPEX/OPEX separation, discounting, inflation, carbon price, or hub expansion.
+
+The rule-based explanations describe the returned schedule but do not prove solver causality. If solutions remain equal after capture, cost, and earlier-start criteria, CBC may choose any equivalent plant identity.
+
+SVG generation is covered by automated XML checks. Microsoft Word insertion requires a separate manual Office check when Word is available.

@@ -1,0 +1,95 @@
+{
+  "defect_id": "CCS-COMB-002",
+  "severity": "HIGH",
+  "category": [
+    "MODEL",
+    "NUMERICAL",
+    "SOLVER",
+    "CAPACITY",
+    "STORAGE"
+  ],
+  "production_optimizer_sha256": "3C1D44DF1A3E27E9A854C34721C8E715BEC1725061D8D56DB35629EE882C3CF6",
+  "common_input": {
+    "planning_horizon_y": 1,
+    "start_year": 2025,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0,
+    "plants": [
+      {
+        "id": 1,
+        "name": "P1",
+        "co2_flow_mtpy": 50000.0,
+        "capture_cost_euro_per_t": 10.0,
+        "remaining_life_y": 1
+      },
+      {
+        "id": 2,
+        "name": "P2",
+        "co2_flow_mtpy": 50001.0,
+        "capture_cost_euro_per_t": 20.0,
+        "remaining_life_y": 1
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "CCS-COMB-002-CAPACITY",
+      "annual_hub_capacity_mtpy": 100000.99999999,
+      "cumulative_storage_capacity_mt": 100000000.0,
+      "manual_enumeration": [
+        {"selected": [], "capture_mt": 0, "feasible": true},
+        {"selected": [1], "capture_mt": 50000, "feasible": true},
+        {"selected": [2], "capture_mt": 50001, "feasible": true},
+        {"selected": [1, 2], "capture_mt": 100001, "feasible": false}
+      ],
+      "expected": {
+        "status": "optimal",
+        "selected": [2],
+        "capture_mt": 50001,
+        "cost_euro": 1000020000000
+      },
+      "actual": {
+        "status": "numerical_error",
+        "selected": [],
+        "capture_mt": 0,
+        "co2_constraint_scale": 10.0,
+        "co2_objective_scale": 10000.0,
+        "message": "solution exceeds annual hub capacity in year index 1"
+      }
+    },
+    {
+      "id": "CCS-COMB-002-STORAGE",
+      "annual_hub_capacity_mtpy": 1000000.0,
+      "cumulative_storage_capacity_mt": 100000.99999999,
+      "manual_enumeration": [
+        {"selected": [], "capture_mt": 0, "feasible": true},
+        {"selected": [1], "capture_mt": 50000, "feasible": true},
+        {"selected": [2], "capture_mt": 50001, "feasible": true},
+        {"selected": [1, 2], "capture_mt": 100001, "feasible": false}
+      ],
+      "expected": {
+        "status": "optimal",
+        "selected": [2],
+        "capture_mt": 50001,
+        "cost_euro": 1000020000000
+      },
+      "actual": {
+        "status": "numerical_error",
+        "selected": [],
+        "capture_mt": 0,
+        "co2_constraint_scale": 10.0,
+        "co2_objective_scale": 10000.0,
+        "message": "solution exceeds cumulative storage capacity"
+      }
+    }
+  ],
+  "numeric_explanation": {
+    "physical_gap_mt": "1e-8",
+    "physical_gap_tonnes": "0.01",
+    "scaled_gap": "1e-7",
+    "cbc_primal_tolerance": "1e-6",
+    "postsolve_physical_tolerance_mt": "2e-10",
+    "effect": "CBC accepts the infeasible two-plant schedule; strict post-solve verification rejects it, so a valid model with a unique optimum returns numerical_error."
+  },
+  "reproducer": "audit_evidence/ccs_comb_001_reaudit_checks.py"
+}

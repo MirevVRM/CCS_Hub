@@ -1,7 +1,9 @@
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from typing import List, Optional
 import pandas as pd
-from models import Plant, SystemParameters, PlantOptResult, YearlyOptResult
+from models import Plant, SystemParameters, PlantOptResult
+from optimizer import ModelData, prepare_model_data
 
 @dataclass
 class DecisionExplanation:
@@ -39,9 +41,24 @@ def generate_explanations(plants: List[Plant],
                           opt_results: List[PlantOptResult], 
                           sys_params: SystemParameters, 
                           yearly_expanded_df: pd.DataFrame,
-                          total_storage_remaining: float) -> List[DecisionExplanation]:
+                          total_storage_remaining: float, *,
+                          model_data: ModelData | None = None) -> List[DecisionExplanation]:
     
     explanations = []
+    if model_data is None:
+        model_data = prepare_model_data(plants, sys_params)
+    starts_by_plant: dict[int, list[int]] = {}
+    for plant_id, start in model_data.allowed_starts:
+        starts_by_plant.setdefault(plant_id, []).append(sys_params.start_year + start - 1)
+    hub_limit = Decimal(str(sys_params.annual_hub_capacity_mtpy))
+    storage_limit = Decimal(str(sys_params.cumulative_storage_capacity_mt))
+    with localcontext() as context:
+        context.prec = 100
+        free_by_year = {year: hub_limit for year in yearly_expanded_df["calendar_year"]}
+        for result in opt_results:
+            if result.selected:
+                for year in range(result.start_calendar_year, result.start_calendar_year + result.active_years):
+                    free_by_year[year] -= model_data.captured_co2_mtpy_decimal[result.plant_id]
     
     # Create a quick lookup for results
     result_dict = {res.plant_id: res for res in opt_results}
@@ -49,84 +66,34 @@ def generate_explanations(plants: List[Plant],
     for plant in plants:
         res = result_dict.get(plant.id)
         
-        # Determine theoretically allowed starts purely based on plant limits (Pre-processing check)
         min_conn = sys_params.minimum_connection_time_y
-        max_active = min(plant.remaining_life_y, sys_params.planning_horizon_y)
-        theoretical_allowed_starts = []
-        
-        cap_eff = sys_params.capture_efficiency
-        annual_cap = plant.co2_flow_mtpy * cap_eff
-        
-        # Hard limits check exactly as in optimizer
-        passes_min_conn = max_active >= min_conn
-        passes_hub_cap = annual_cap <= sys_params.annual_hub_capacity_mtpy
-        passes_storage = (annual_cap * min_conn) <= sys_params.cumulative_storage_capacity_mt
-        
-        failed_min_time = not passes_min_conn
-        failed_hub_cap = not passes_hub_cap
-        failed_storage = not passes_storage
-        
-        # Status A: Filtered Out Early
-        if failed_min_time or failed_hub_cap or failed_storage:
-            reason = []
-            if failed_min_time:
-                reason.append(f"remaining life ({plant.remaining_life_y}y) < minimum connection time ({min_conn}y)")
-            if failed_hub_cap:
-                reason.append(f"annual capture ({annual_cap:.2f} Mt) > hub capacity ({sys_params.annual_hub_capacity_mtpy:.2f} Mt)")
-            if failed_storage:
-                reason.append(f"minimum absolute storage volume needed > total system storage capacity")
-                
-            reason_text = " and ".join(reason)
-            exp = DecisionExplanation(
-                plant_id=plant.id,
-                plant_name=plant.name,
-                status="Filtered Out Early",
-                reason_type="exact",
-                explanation_text=f"Plant was excluded before optimization because {reason_text}.",
-                annual_captured_co2_mtpy=annual_cap,
-                capture_cost_euro_per_t=plant.capture_cost_euro_per_t,
-                passes_min_connection=passes_min_conn,
-                passes_hub_capacity_alone=passes_hub_cap,
-                passes_storage_capacity_alone=passes_storage,
-                has_feasible_starts=False,
-                selected_in_final_optimum=False
-            )
-            explanations.append(exp)
-            continue
-            
-        # Calculate earliest feasible start based on horizon
-        storage_shrunk_starts = False
-        for calendar_year in range(sys_params.start_year, sys_params.start_year + sys_params.planning_horizon_y):
-            t_index = calendar_year - sys_params.start_year + 1
-            life_at_start = plant.remaining_life_y - (t_index - 1)
-            
-            if life_at_start <= 0:
-                continue
-                
-            years_active = min(life_at_start, sys_params.start_year + sys_params.planning_horizon_y - calendar_year)
-            if years_active >= sys_params.minimum_connection_time_y:
-                if (years_active * annual_cap) <= sys_params.cumulative_storage_capacity_mt:
-                    theoretical_allowed_starts.append(calendar_year)
-                else:
-                    storage_shrunk_starts = True
-                
+        annual_cap = model_data.captured_co2_mtpy[plant.id]
+        annual_exact = model_data.captured_co2_mtpy_decimal[plant.id]
+        passes_min_conn = min(plant.remaining_life_y, sys_params.planning_horizon_y) >= min_conn
+        passes_hub_cap = annual_exact <= hub_limit
+        with localcontext() as context:
+            context.prec = 100
+            min_storage_needed = annual_exact * min_conn
+        passes_storage = min_storage_needed <= storage_limit
+        theoretical_allowed_starts = starts_by_plant.get(plant.id, [])
+
         if not theoretical_allowed_starts:
-            exp = DecisionExplanation(
-                plant_id=plant.id, plant_name=plant.name, status="Filtered Out Early", reason_type="exact",
-                explanation_text="Plant cannot meet minimum connection time within the planning horizon.",
+            reasons = ", ".join(model_data.presolve_reasons[plant.id])
+            explanations.append(DecisionExplanation(
+                plant_id=plant.id, plant_name=plant.name, status="Filtered Out Early",
+                reason_type="exact",
+                explanation_text=f"No connection year satisfies the constraints for this plant ({reasons}).",
                 annual_captured_co2_mtpy=annual_cap,
                 capture_cost_euro_per_t=plant.capture_cost_euro_per_t,
                 passes_min_connection=passes_min_conn,
                 passes_hub_capacity_alone=passes_hub_cap,
                 passes_storage_capacity_alone=passes_storage,
-                has_feasible_starts=False,
-                selected_in_final_optimum=False
-            )
-            explanations.append(exp)
+            ))
             continue
-            
+
         earliest_start = theoretical_allowed_starts[0]
         latest_start = theoretical_allowed_starts[-1]
+        storage_shrunk_starts = earliest_start > sys_params.start_year
         early_life = plant.remaining_life_y - (earliest_start - sys_params.start_year)
         max_possible_cum = min(early_life, sys_params.start_year + sys_params.planning_horizon_y - earliest_start) * annual_cap
         
@@ -171,18 +138,16 @@ def generate_explanations(plants: List[Plant],
                 for y in theoretical_allowed_starts:
                     if y >= actual_start:
                         break
-                    # check capacity in that year
-                    cap_in_y = yearly_expanded_df.loc[yearly_expanded_df['calendar_year'] == y, 'free_capacity_mtpy'].values[0]
-                    if cap_in_y < res.annual_captured_co2_mtpy:
+                    if any(free_by_year[year] < annual_exact for year in range(y, actual_start)):
                          blocked_years.append(y)
                 
                 exp.blocked_earlier_years = blocked_years
                 
                 if blocked_years:
-                     exp.explanation_text = f"Start was delayed to {actual_start}. In the currently selected optimal schedule, earlier connection in years {blocked_years} is blocked because the Annual Hub Capacity is saturated. Note this constraint is relative to the optimum found."
+                     exp.explanation_text = f"With the other connections held fixed, starting in {blocked_years} would exceed annual hub capacity before the selected start in {actual_start}."
                      exp.reason_type = "exact_in_current_schedule"
                 else:
-                     exp.explanation_text = f"Start was delayed to {actual_start} even though earlier years appear feasible based on Hub Capacity alone. This indicates an equivalent optimum where shifting the start year did not change the objective, or it was pushed to accommodate another plant."
+                     exp.explanation_text = f"The returned schedule starts this plant in {actual_start}. Annual hub capacity alone does not explain the delay."
                      exp.reason_type = "inferred"
                      
             explanations.append(exp)
@@ -208,14 +173,12 @@ def generate_explanations(plants: List[Plant],
             )
             
             # Why was it rejected?
-            min_storage_needed = annual_cap * sys_params.minimum_connection_time_y
-            
             if total_storage_remaining < min_storage_needed:
                 exp.reason_type = "inferred"
                 exp.explanation_text = f"The plant had {len(theoretical_allowed_starts)} feasible start options but was not included. The global Cumulative Storage Capacity was nearly exhausted, and this plant likely lost its place to a more cost-effective combination of competitors."
             else:
                 exp.reason_type = "inferred"
-                exp.explanation_text = f"The plant had {len(theoretical_allowed_starts)} feasible start options but was not included in the optimal solution. Under the current system-wide limits (Hub Capacity), other combinations provided a better objective value (more CO2 captured or lower cost)."
+                exp.explanation_text = f"The plant had {len(theoretical_allowed_starts)} individually feasible start options. It was not selected in the returned schedule."
                 
             explanations.append(exp)
 

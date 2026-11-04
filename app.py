@@ -1,25 +1,40 @@
 import streamlit as st
 import pandas as pd
 import json
-import io
-import os
-import glob
+import colorsys
 from dataclasses import asdict
 
 import altair as alt
+from chart_export import chart_to_svg
 
 # Import existing models and optimization logic
-from models import Plant, SystemParameters
 from data_io import (
-    validate_input_data, 
-    load_scenario_from_excel, 
-    load_plants_from_csv, 
-    save_results_to_excel, 
-    save_results_to_csv_zip, 
-    create_excel_template
+    create_excel_template,
+    load_plants_from_csv,
+    load_scenario_from_excel,
+    parse_scenario_json_bytes,
+    save_results_to_csv_zip,
+    save_results_to_excel,
+    scenario_fingerprint,
 )
-from optimizer import prepare_model_data, build_and_solve_optimizations, generate_results
-from explainer import generate_explanations
+from analytics import build_hub_load_chart_data, build_result_analytics
+from optimizer import (
+    OptimizationStatus,
+    generate_results,
+    prepare_model_data,
+    solve_optimization,
+)
+from validation import (
+    MAX_ANNUAL_CAPACITY_MTPY,
+    MAX_PLANNING_HORIZON_Y,
+    MAX_START_YEAR,
+    MAX_STORAGE_CAPACITY_MT,
+    MIN_MODEL_VALUE,
+    MIN_START_YEAR,
+    PLANT_REQUIRED_FIELDS,
+    parse_plants,
+    parse_system_parameters,
+)
 
 st.set_page_config(page_title="CCS Hub Optimization", layout="wide")
 
@@ -27,35 +42,55 @@ st.set_page_config(page_title="CCS Hub Optimization", layout="wide")
 # Helper Functions
 # ==============================================================================
 
-# Unused old JSON routines removed (glob and save to disk)
+DEFAULT_SYSTEM_PARAMETERS = {
+    "planning_horizon_y": 25,
+    "start_year": 2025,
+    "annual_hub_capacity_mtpy": 20.0,
+    "cumulative_storage_capacity_mt": 500.0,
+    "minimum_connection_time_y": 10,
+    "capture_efficiency": 0.9,
+}
+
+
 def create_new_scenario():
     """Initializes empty state."""
-    st.session_state.sys_params = {
-        "planning_horizon_y": 25,
-        "start_year": 2025,
-        "annual_hub_capacity_mtpy": 20.0,
-        "cumulative_storage_capacity_mt": 500.0,
-        "minimum_connection_time_y": 10,
-        "capture_efficiency": 0.9
-    }
-    st.session_state.plants_df = pd.DataFrame(columns=["id", "name", "co2_flow_mtpy", "capture_cost_euro_per_t", "remaining_life_y", "max_co2_mt"])
+    st.session_state.sys_params = DEFAULT_SYSTEM_PARAMETERS.copy()
+    st.session_state.plants_df = pd.DataFrame(columns=list(PLANT_REQUIRED_FIELDS))
 
-def save_results(plant_results, yearly_results, summary, plant_year_df, yearly_expanded_df, explanations, filename="results.json"):
-    """Saves the output of the optimization to a JSON file, including detailed analytics."""
-    if not filename.endswith('.json'):
-         filename += '.json'
-         
-    output_data = {
-        "system_summary": asdict(summary),
-        "plant_results": [asdict(pr) for pr in plant_results],
-        "yearly_hub_load": yearly_expanded_df.to_dict(orient="records"),
-        "plant_year_contributions": plant_year_df.to_dict(orient="records"),
-        "decision_explanations": [asdict(e) for e in explanations]
-    }
-    
-    with open(filename, 'w', encoding='utf-8') as f:
-        json.dump(output_data, f, indent=2, ensure_ascii=False)
-    st.success(f"Saved results and detailed analytics to {filename}")
+
+def plants_to_input_dataframe(plants) -> pd.DataFrame:
+    """Keep only user-controlled plant inputs; derived fields stay internal."""
+    return pd.DataFrame(
+        [
+            {field: getattr(plant, field) for field in PLANT_REQUIRED_FIELDS}
+            for plant in plants
+        ],
+        columns=list(PLANT_REQUIRED_FIELDS),
+    )
+
+
+def clear_state_validation_error():
+    st.session_state.state_validation_error = None
+
+
+def generate_distinct_colors(count: int) -> list[str]:
+    """Generate deterministic colors without a fixed 30-item palette."""
+    if count <= 0:
+        return []
+    colors = []
+    for index in range(count):
+        hue = (index * 0.618033988749895) % 1.0
+        red, green, blue = colorsys.hsv_to_rgb(hue, 0.65, 0.78)
+        colors.append(f"#{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}")
+    return colors
+
+
+def round_numeric_for_display(dataframe: pd.DataFrame, decimals: int = 6) -> pd.DataFrame:
+    """Round only presentation copies; calculations and exported data stay untouched."""
+    display = dataframe.copy()
+    float_columns = display.select_dtypes(include=["float", "float32", "float64"]).columns
+    display[float_columns] = display[float_columns].round(decimals)
+    return display
 
 def apply_universal_chart_formatting(chart: alt.Chart, force_black: bool = False) -> alt.Chart:
     """
@@ -98,9 +133,7 @@ def apply_universal_chart_formatting(chart: alt.Chart, force_black: bool = False
 def render_download_button(chart_export: alt.Chart, filename: str, key: str):
     """Generates an SVG on the server and provides a download button."""
     try:
-        f = io.StringIO()
-        chart_export.save(f, format='svg')
-        svg_data = f.getvalue()
+        svg_data = chart_to_svg(chart_export)
         st.download_button("📥 Download SVG for Word", data=svg_data, file_name=filename, mime="image/svg+xml", key=key)
     except Exception as e:
         st.error(f"SVG export failed. Please ensure `vl-convert-python` is installed. Error: {e}")
@@ -115,6 +148,40 @@ if 'sys_params' not in st.session_state:
 if 'run_results' not in st.session_state:
     st.session_state.run_results = None
 
+if 'results_stale' not in st.session_state:
+    st.session_state.results_stale = False
+
+if 'state_validation_error' not in st.session_state:
+    st.session_state.state_validation_error = None
+
+try:
+    normalized_system = parse_system_parameters(st.session_state.sys_params)
+    st.session_state.sys_params = asdict(normalized_system)
+except (TypeError, ValueError) as exc:
+    st.session_state.state_validation_error = str(exc)
+    st.session_state.sys_params = DEFAULT_SYSTEM_PARAMETERS.copy()
+    st.session_state.run_results = None
+    st.session_state.results_stale = False
+
+if st.session_state.state_validation_error:
+    st.error(
+        "Invalid system parameter state was rejected and defaults were restored: "
+        f"{st.session_state.state_validation_error}"
+    )
+
+if st.session_state.state_validation_error is None:
+    try:
+        normalized_plants = parse_plants(
+            st.session_state.plants_df.to_dict(orient="records"),
+            "Plants table rows",
+        )
+        st.session_state.plants_df = plants_to_input_dataframe(normalized_plants)
+    except (TypeError, ValueError) as exc:
+        st.session_state.state_validation_error = str(exc)
+        st.session_state.run_results = None
+        st.session_state.results_stale = False
+        st.error(f"Invalid plant state was rejected: {exc}")
+
 # ==============================================================================
 # UI Sidebar
 # ==============================================================================
@@ -125,6 +192,8 @@ with st.sidebar:
     if st.button("🔄 Create New Scenario", width="stretch"):
         create_new_scenario()
         st.session_state.run_results = None
+        st.session_state.results_stale = False
+        st.session_state.state_validation_error = None
         st.success("Started a new empty scenario.")
         
     st.divider()
@@ -137,41 +206,36 @@ with st.sidebar:
             try:
                 import dataclasses
                 if uploaded_file.name.endswith('.json'):
-                    data = json.loads(uploaded_file.getvalue().decode('utf-8'))
-                    if "system_summary" in data:
-                        st.error("This is a results file, not a scenario.")
-                    else:
-                        st.session_state.sys_params = data.get("system_parameters", st.session_state.sys_params)
-                        st.session_state.plants_df = pd.DataFrame(data.get("plants", []))
-                        st.success(f"Loaded JSON: {uploaded_file.name}")
-                        st.session_state.run_results = None
+                    plants, sys_params = parse_scenario_json_bytes(uploaded_file.getvalue())
+                    new_system = dataclasses.asdict(sys_params)
+                    new_plants = plants_to_input_dataframe(plants)
+                    st.session_state.sys_params = new_system
+                    st.session_state.plants_df = new_plants
+                    st.success(f"Loaded JSON: {uploaded_file.name}")
+                    st.session_state.run_results = None
                 elif uploaded_file.name.endswith('.xlsx'):
                     plants, sys_params = load_scenario_from_excel(uploaded_file)
-                    st.session_state.sys_params = dataclasses.asdict(sys_params)
-                    st.session_state.plants_df = pd.DataFrame([dataclasses.asdict(p) for p in plants])
+                    new_system = dataclasses.asdict(sys_params)
+                    new_plants = plants_to_input_dataframe(plants)
+                    st.session_state.sys_params = new_system
+                    st.session_state.plants_df = new_plants
                     st.success(f"Loaded Excel: {uploaded_file.name}")
                     st.session_state.run_results = None
                 elif uploaded_file.name.endswith('.csv'):
                     plants = load_plants_from_csv(uploaded_file)
-                    st.session_state.plants_df = pd.DataFrame([dataclasses.asdict(p) for p in plants])
+                    new_plants = plants_to_input_dataframe(plants)
+                    st.session_state.plants_df = new_plants
                     st.success(f"Loaded CSV Plants: {uploaded_file.name}. System parameters remain unchanged.")
                     st.session_state.run_results = None
-                
-                # Auto-calculate max co2
-                if not st.session_state.plants_df.empty:
-                    st.session_state.plants_df['max_co2_mt'] = st.session_state.plants_df['co2_flow_mtpy'] * st.session_state.plants_df['remaining_life_y']
+                st.session_state.results_stale = False
+                st.session_state.state_validation_error = None
             except Exception as e:
                 st.error(f"Error loading file: {e}")
 
     st.divider()
     
     st.subheader("Save Current Scenario")
-    scenario_data = {
-        "system_parameters": st.session_state.sys_params,
-        "plants": st.session_state.plants_df.to_dict('records')
-    }
-    scenario_json = json.dumps(scenario_data, indent=2, ensure_ascii=False)
-    st.download_button("Download JSON Scenario", data=scenario_json, file_name="scenario.json", mime="application/json")
+    scenario_export = st.container()
     
     st.divider()
     
@@ -202,23 +266,85 @@ with tab_sys:
     
     with col1:
         st.session_state.sys_params["planning_horizon_y"] = st.number_input(
-            "Planning Horizon (years) [T]", value=int(st.session_state.sys_params["planning_horizon_y"]))
+            "Planning Horizon (years) [T]",
+            min_value=1,
+            max_value=MAX_PLANNING_HORIZON_Y,
+            value=int(st.session_state.sys_params["planning_horizon_y"]),
+            on_change=clear_state_validation_error,
+        )
             
         st.session_state.sys_params["start_year"] = st.number_input(
-            "Start Year", value=int(st.session_state.sys_params["start_year"]))
+            "Start Year",
+            min_value=MIN_START_YEAR,
+            max_value=MAX_START_YEAR,
+            value=int(st.session_state.sys_params["start_year"]),
+            on_change=clear_state_validation_error,
+        )
             
         st.session_state.sys_params["capture_efficiency"] = st.number_input(
-            "Capture Efficiency [\u03B7]", step=0.05, value=float(st.session_state.sys_params["capture_efficiency"]))
+            "Capture Efficiency [η] (fraction, 0–1)",
+            min_value=MIN_MODEL_VALUE,
+            max_value=1.0,
+            step=0.05,
+            value=float(st.session_state.sys_params["capture_efficiency"]),
+            on_change=clear_state_validation_error,
+        )
             
     with col2:
         st.session_state.sys_params["annual_hub_capacity_mtpy"] = st.number_input(
-            "Annual Hub Capacity (Mt/y) [A]", step=1.0, value=float(st.session_state.sys_params["annual_hub_capacity_mtpy"]))
+            "Annual Hub Capacity (Mt/y) [A]",
+            min_value=MIN_MODEL_VALUE,
+            max_value=MAX_ANNUAL_CAPACITY_MTPY,
+            step=1.0,
+            value=float(st.session_state.sys_params["annual_hub_capacity_mtpy"]),
+            on_change=clear_state_validation_error,
+        )
             
         st.session_state.sys_params["cumulative_storage_capacity_mt"] = st.number_input(
-            "Cumulative Storage Capacity (Mt) [G]", step=10.0, value=float(st.session_state.sys_params["cumulative_storage_capacity_mt"]))
+            "Cumulative Storage Capacity (Mt) [G]",
+            min_value=MIN_MODEL_VALUE,
+            max_value=MAX_STORAGE_CAPACITY_MT,
+            step=10.0,
+            value=float(st.session_state.sys_params["cumulative_storage_capacity_mt"]),
+            on_change=clear_state_validation_error,
+        )
             
         st.session_state.sys_params["minimum_connection_time_y"] = st.number_input(
-            "Minimum Connection Time (years) [m]", value=int(st.session_state.sys_params["minimum_connection_time_y"]))
+            "Minimum Connection Time (years) [m]",
+            min_value=1,
+            max_value=MAX_PLANNING_HORIZON_Y,
+            value=int(st.session_state.sys_params["minimum_connection_time_y"]),
+            on_change=clear_state_validation_error,
+        )
+
+
+with scenario_export:
+    scenario_data = {
+        "system_parameters": st.session_state.sys_params,
+        "plants": st.session_state.plants_df.to_dict("records"),
+    }
+    try:
+        scenario_json = json.dumps(scenario_data, indent=2, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        st.error(f"Current scenario cannot be exported until invalid values are corrected: {exc}")
+    else:
+        st.download_button("Download JSON Scenario", data=scenario_json, file_name="scenario.json", mime="application/json")
+
+try:
+    current_input_fingerprint = scenario_fingerprint(
+        st.session_state.sys_params,
+        st.session_state.plants_df,
+    )
+except (TypeError, ValueError) as exc:
+    current_input_fingerprint = None
+    st.session_state.run_results = None
+    st.session_state.results_stale = False
+    st.error(f"Current input state is invalid: {exc}")
+if st.session_state.run_results is not None:
+    result_fingerprint = st.session_state.run_results.get("input_fingerprint")
+    if result_fingerprint != current_input_fingerprint:
+        st.session_state.run_results = None
+        st.session_state.results_stale = True
 
 
 # ----------------- Tab 2: Plants Configuration -----------------
@@ -233,7 +359,6 @@ with tab_plants:
         "co2_flow_mtpy": st.column_config.NumberColumn("Gen. CO₂ Flow (Mt/y)", format="%.3f"),
         "capture_cost_euro_per_t": st.column_config.NumberColumn("Capture Cost (€/t)", format="%.2f"),
         "remaining_life_y": st.column_config.NumberColumn("Remaining Life (y)", format="%d"),
-        "max_co2_mt": st.column_config.NumberColumn("Max Gen. CO₂ (Mt)  [Auto]", format="%.3f")
     }
 
     # Display dataframe (Read-Only)
@@ -247,116 +372,94 @@ with tab_plants:
 # ----------------- Tab 3: Optimization & Results -----------------
 with tab_opt:
     st.header("Optimization Engine")
+
+    stale_warning = st.empty()
+    if st.session_state.results_stale:
+        stale_warning.warning("Inputs changed. Previous optimization results were invalidated; run the optimization again.")
     
-    if st.button("🚀 Run Two-Stage Optimization", type="primary", width="stretch"):
-        st.session_state.run_results = None # Clear previous
-        
-        # 1. Convert state back to dataclasses
-        sys_obj = SystemParameters(**st.session_state.sys_params)
-        
+    if st.button("🚀 Run Lexicographic Optimization", type="primary", width="stretch"):
+        st.session_state.run_results = None
+        st.session_state.results_stale = False
+        stale_warning.empty()
+        if st.session_state.state_validation_error:
+            st.error(f"Data validation failed: {st.session_state.state_validation_error}")
+            st.stop()
         try:
-            plant_objs = []
-            for _, row in st.session_state.plants_df.iterrows():
-                # Avoid passing completely empty rows
-                if pd.isna(row['id']) or row['name'] == "":
-                     continue
-                
-                plant_objs.append(Plant(
-                    id=int(row['id']),
-                    name=str(row['name']),
-                    co2_flow_mtpy=float(row['co2_flow_mtpy']),
-                    capture_cost_euro_per_t=float(row['capture_cost_euro_per_t']),
-                    remaining_life_y=int(row['remaining_life_y']),
-                    max_co2_mt=float(row['max_co2_mt'])
-                ))
-                
+            sys_obj = parse_system_parameters(st.session_state.sys_params)
+            plant_objs = parse_plants(
+                st.session_state.plants_df.to_dict(orient="records"),
+                "Plants table rows",
+            )
             if not plant_objs:
-                 st.error("No valid plants found. Please add plants in the Configuration tab.")
-                 st.stop()
-                 
-            # 1.5 Validate input data
-            try:
-                validate_input_data(plant_objs, sys_obj)
-            except Exception as e:
-                st.error(f"Data validation failed: {e}")
+                st.error("No valid plants found. Please add plants in the Configuration tab.")
                 st.stop()
-                 
-            # 2. Build model data
+
             model_data = prepare_model_data(plant_objs, sys_obj)
-            
-            if not model_data.allowed_starts:
-                st.error("Error: No valid connection options found. All plants fail the minimum connection time or hub capacity limits.")
-                st.stop()
-                
-            # 3. Solve Phase 1 & 2
+
             with st.status("Running Optimization Engine...", expanded=True) as status:
                 def ui_log(msg: str):
                     status.write(msg)
-                    if "⚙️" in msg or "✅" in msg or "❌" in msg:
-                        status.update(label=msg)
-                
-                solution = build_and_solve_optimizations(model_data, log_callback=ui_log)
-                
-                if solution is not None:
+                    status.update(label=msg)
+
+                outcome = solve_optimization(model_data, log_callback=ui_log)
+
+                if outcome.status == OptimizationStatus.NO_ALLOWED_STARTS:
+                    status.update(label="Calculation complete. No feasible connections.", state="complete", expanded=False)
+                elif outcome.status == OptimizationStatus.OPTIMAL:
                     status.update(label="✅ Optimization Complete!", state="complete", expanded=False)
+                elif (
+                    outcome.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL
+                    and outcome.solution is not None
+                ):
+                    status.update(
+                        label="⚠️ Feasible solution — optimality not proven",
+                        state="error",
+                        expanded=True,
+                    )
                 else:
                     status.update(label="❌ Optimization Failed", state="error", expanded=True)
-                
-            # 4. Handle Result
-            if solution is None:
-                st.error("Optimization could not find a feasible solution. Your constraints (Storage / Hub / Connection Time) might be too restrictive.")
+
+            if not outcome.has_feasible_solution:
+                detail = outcome.diagnostics.get("message") or outcome.diagnostics.get("pulp_status")
+                st.error(f"Optimization status: {outcome.status.value}. {detail or ''}".strip())
             else:
-                st.success("Optimization completed successfully!")
-                plant_res, yearly_res, summary = generate_results(model_data, solution)
-                
-                # --- PREPARE DETAILED ANALYTICS DATAFRAMES ---
-                
-                # 1. Yearly Cumulative Expansion
-                y_df = pd.DataFrame([asdict(y) for y in yearly_res])
-                y_df['cumulative_storage_used_mt'] = y_df['hub_load_mtpy'].cumsum()
-                y_df['storage_remaining_mt'] = sys_obj.cumulative_storage_capacity_mt - y_df['cumulative_storage_used_mt']
-                
-                # 2. Plant-Year Flat Contributions
-                flat_data = []
-                for p in plant_res:
-                    # We need to trace cumulative captured for this specific plant manually
-                    cum_cap_plant = 0.0
-                    for yr in yearly_res:
-                        is_active = False
-                        contribution = 0.0
-                        if p.selected and p.start_calendar_year is not None:
-                            if p.start_calendar_year <= yr.calendar_year < (p.start_calendar_year + p.active_years):
-                                is_active = True
-                                contribution = p.annual_captured_co2_mtpy
-                                cum_cap_plant += contribution
-                                
-                        flat_data.append({
-                            "plant_id": p.plant_id,
-                            "plant_name": p.plant_name,
-                            "calendar_year": yr.calendar_year,
-                            "selected": p.selected,
-                            "active_in_year": is_active,
-                            "generated_co2_mtpy": p.annual_generated_co2_mtpy if is_active else 0.0,
-                            "captured_co2_mtpy": p.annual_captured_co2_mtpy if is_active else 0.0,
-                            "residual_co2_mtpy": p.annual_residual_co2_mtpy if is_active else 0.0,
-                            "contribution_to_hub_load_mtpy": contribution,
-                            "cumulative_captured_to_date_by_plant": cum_cap_plant
-                        })
-                
-                flat_df = pd.DataFrame(flat_data)
-                
-                # 3. Generate Rule-Based Explanations
-                explanations = generate_explanations(plant_objs, plant_res, sys_obj, y_df, summary.storage_remaining_mt)
-                
+                if outcome.status == OptimizationStatus.NO_ALLOWED_STARTS:
+                    st.info("No plants can connect. See Decision Explanations for the reasons.")
+                elif outcome.status == OptimizationStatus.OPTIMAL:
+                    st.success("Optimization completed successfully!")
+                else:
+                    st.warning(
+                        "A feasible solution is shown, but full lexicographic "
+                        "optimality was not proven before the solver stopped."
+                    )
+                outcome_message = outcome.diagnostics.get("message")
+                plant_res, yearly_res, summary = generate_results(
+                    model_data,
+                    outcome.solution,
+                    optimization_status=outcome.status,
+                    optimization_message=(
+                        str(outcome_message) if outcome_message else None
+                    ),
+                )
+                _, _, _, flat_df, y_df, explanations = build_result_analytics(
+                    model_data,
+                    plant_res,
+                    yearly_res,
+                    summary,
+                )
                 st.session_state.run_results = {
                     "plants": plant_res,
                     "yearly": yearly_res,
                     "summary": summary,
                     "yearly_expanded_df": y_df,
                     "plant_year_df": flat_df,
-                    "explanations": explanations
+                    "explanations": explanations,
+                    "input_fingerprint": current_input_fingerprint,
+                    "optimization_diagnostics": outcome.diagnostics,
+                    "optimization_status": outcome.status.value,
                 }
-                
+        except ValueError as e:
+            st.error(f"Data validation failed: {e}")
         except Exception as e:
             st.error(f"An error occurred during formulation/optimization: {e}")
 
@@ -365,12 +468,19 @@ with tab_opt:
         st.divider()
         res = st.session_state.run_results
         smry = res["summary"]
+
+        if smry.optimization_status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL.value:
+            st.warning(
+                "Displayed results are feasible, but full lexicographic "
+                "optimality was not proven."
+            )
         
         # Top Metrics
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Total Captured CO₂", f"{smry.total_captured_co2_mt:.3f} Mt")
         m2.metric("Total Capture Cost", f"€ {smry.total_capture_cost_euro:,.0f}")
-        m3.metric("Avg Capture Cost", f"{smry.average_capture_cost_euro_per_t:.2f} €/t")
+        average = smry.average_capture_cost_euro_per_t
+        m3.metric("Avg Capture Cost", f"{average:.2f} €/t" if average is not None else "N/A")
         m4.metric("Storage Used", f"{smry.storage_used_mt:.3f} Mt")
         m5.metric("Storage Remaining", f"{smry.storage_remaining_mt:.3f} Mt")
         
@@ -379,13 +489,19 @@ with tab_opt:
         st.subheader("Plant Contributions Overview")
         
         p_df = pd.DataFrame([asdict(p) for p in res["plants"]])
+        p_df['plant_label'] = p_df.apply(
+            lambda row: f"[{int(row['plant_id'])}] {row['plant_name']}", axis=1
+        )
         selected_p_df = p_df[p_df['selected'] == True].copy()
         
         # Consistent Color Palette for Export & UI
-        all_plants = sorted(p_df['plant_name'].unique())
-        # Tableau 10 standard professional palette
-        hex_colors = ["#4c78a8", "#f58518", "#e45756", "#72b7b2", "#54a24b", "#eeca3b", "#b279a2", "#ff9da6", "#9d755d", "#bab0ac"] * 3
-        plant_color_scale = alt.Scale(domain=all_plants, range=hex_colors[:len(all_plants)])
+        all_plants = sorted(p_df['plant_label'].unique())
+        plant_color_scale = alt.Scale(
+            domain=all_plants,
+            range=generate_distinct_colors(len(all_plants)),
+        )
+        if len(all_plants) > 30:
+            st.info("Large portfolio: charts use unique ID-prefixed labels; use the tables for exact identification.")
         
         if not selected_p_df.empty and smry.total_captured_co2_mt > 0:
             selected_p_df['co2_share_pct'] = (selected_p_df['cumulative_captured_co2_mt'] / smry.total_captured_co2_mt * 100).round(1)
@@ -400,24 +516,25 @@ with tab_opt:
                 
             selected_p_df['cost_label'] = selected_p_df.apply(lambda x: f"{fmt_cost(x['total_capture_cost_euro'])} ({x['cost_share_pct']}%)", axis=1)
 
-            hover = alt.selection_point(on='mouseover', empty=True, nearest=False, fields=['plant_name'])
+            hover = alt.selection_point(on='mouseover', empty=True, nearest=False, fields=['plant_label'])
             
             max_co2 = float(selected_p_df['cumulative_captured_co2_mt'].max())
             max_cost = float(selected_p_df['total_capture_cost_euro'].max())
             
-            sorted_co2 = selected_p_df.sort_values(by='cumulative_captured_co2_mt', ascending=False)['plant_name'].tolist()
-            sorted_cost = selected_p_df.sort_values(by='total_capture_cost_euro', ascending=False)['plant_name'].tolist()
+            sorted_co2 = selected_p_df.sort_values(by='cumulative_captured_co2_mt', ascending=False)['plant_label'].tolist()
+            sorted_cost = selected_p_df.sort_values(by='total_capture_cost_euro', ascending=False)['plant_label'].tolist()
 
             # --- CO2 Chart ---
             def get_bar_co2(interactive=True):
                 op = alt.condition(hover, alt.value(1.0), alt.value(0.4)) if interactive else alt.value(1.0)
                 return alt.Chart(selected_p_df).mark_bar(cornerRadiusEnd=3).encode(
                     x=alt.X('cumulative_captured_co2_mt:Q', title='Captured CO₂ (Mt)', scale=alt.Scale(domain=[0, max_co2 * 1.30])),
-                    y=alt.Y('plant_name:N', sort=sorted_co2, title=None),
-                    color=alt.Color('plant_name:N', legend=None, scale=plant_color_scale),
+                    y=alt.Y('plant_label:N', sort=sorted_co2, title=None),
+                    color=alt.Color('plant_label:N', legend=None, scale=plant_color_scale),
                     opacity=op,
                     tooltip=[
                         alt.Tooltip('plant_name:N', title='Plant'),
+                        alt.Tooltip('plant_id:Q', title='Plant ID'),
                         alt.Tooltip('cumulative_captured_co2_mt:Q', title='CO2 Captured (Mt)', format='.3f'),
                         alt.Tooltip('co2_share_pct:Q', title='Share (%)', format='.1f')
                     ]
@@ -430,12 +547,13 @@ with tab_opt:
                     align='left', baseline='middle', dx=4, fontWeight='bold', clip=False,
                     size=alt.expr("max(13, min(width / 40, 18))"), color=color_hex
                 ).encode(
-                    x=alt.X('cumulative_captured_co2_mt:Q'), y=alt.Y('plant_name:N', sort=sorted_co2),
+                    x=alt.X('cumulative_captured_co2_mt:Q'), y=alt.Y('plant_label:N', sort=sorted_co2),
                     text='co2_label:N', opacity=op
                 )
 
-            export_h = min(450, max(300, len(selected_p_df)*60))
-            chart_co2_ui = apply_universal_chart_formatting((get_bar_co2(True) + get_text_co2('currentColor', True)).properties(title="Total Captured CO₂ Share", height=min(350, max(200, len(selected_p_df)*42))).add_params(hover))
+            export_h = min(1200, max(300, len(selected_p_df)*42))
+            ui_h = min(800, max(200, len(selected_p_df)*32))
+            chart_co2_ui = apply_universal_chart_formatting((get_bar_co2(True) + get_text_co2('currentColor', True)).properties(title="Total Captured CO₂ Share", height=ui_h).add_params(hover))
             chart_co2_export = apply_universal_chart_formatting((get_bar_co2(False) + get_text_co2('#000000', False)).properties(
                 title="Total Captured CO₂ Share", width=700, height=export_h
             ), force_black=True)
@@ -451,11 +569,12 @@ with tab_opt:
                                 labelExpr="datum.value >= 1e9 ? '€' + format(datum.value / 1e9, '.0f') + 'B' : datum.value >= 1e6 ? '€' + format(datum.value / 1e6, '.0f') + 'M' : '€' + format(datum.value, '.0f')",
                                 tickCount=5
                             )),
-                    y=alt.Y('plant_name:N', sort=sorted_cost, title=None),
-                    color=alt.Color('plant_name:N', legend=None, scale=plant_color_scale),
+                    y=alt.Y('plant_label:N', sort=sorted_cost, title=None),
+                    color=alt.Color('plant_label:N', legend=None, scale=plant_color_scale),
                     opacity=op,
                     tooltip=[
                         alt.Tooltip('plant_name:N', title='Plant'),
+                        alt.Tooltip('plant_id:Q', title='Plant ID'),
                         alt.Tooltip('total_capture_cost_euro:Q', title='Capture Cost (€)', format=',.0f'),
                         alt.Tooltip('cost_share_pct:Q', title='Share (%)', format='.1f')
                     ]
@@ -468,11 +587,11 @@ with tab_opt:
                     align='left', baseline='middle', dx=4, fontWeight='bold', clip=False,
                     size=alt.expr("max(13, min(width / 40, 18))"), color=color_hex
                 ).encode(
-                    x=alt.X('total_capture_cost_euro:Q'), y=alt.Y('plant_name:N', sort=sorted_cost),
+                    x=alt.X('total_capture_cost_euro:Q'), y=alt.Y('plant_label:N', sort=sorted_cost),
                     text='cost_label:N', opacity=op
                 )
 
-            chart_cost_ui = apply_universal_chart_formatting((get_bar_cost(True) + get_text_cost('currentColor', True)).properties(title="Total Capture Cost Share", height=min(350, max(200, len(selected_p_df)*42))).add_params(hover))
+            chart_cost_ui = apply_universal_chart_formatting((get_bar_cost(True) + get_text_cost('currentColor', True)).properties(title="Total Capture Cost Share", height=ui_h).add_params(hover))
             chart_cost_export = apply_universal_chart_formatting((get_bar_cost(False) + get_text_cost('#000000', False)).properties(
                 title="Total Capture Cost Share", width=700, height=export_h
             ), force_black=True)
@@ -494,12 +613,16 @@ with tab_opt:
             st.subheader("Plant Outcomes")
             
             # Reformat slightly for better display
-            display_p_df = p_df[['plant_id', 'plant_name', 'selected', 'start_calendar_year', 'active_years', 'cumulative_captured_co2_mt', 'total_capture_cost_euro']].copy()
+            display_p_df = round_numeric_for_display(
+                p_df[['plant_id', 'plant_name', 'selected', 'start_calendar_year', 'active_years', 'cumulative_captured_co2_mt', 'total_capture_cost_euro']]
+            )
             st.dataframe(display_p_df, width="stretch")
             
         with col_res2:
             st.subheader("Hub Load by Year (Summary)")
-            display_y_df = res["yearly_expanded_df"][['calendar_year', 'hub_load_mtpy', 'free_capacity_mtpy']].copy()
+            display_y_df = round_numeric_for_display(
+                res["yearly_expanded_df"][['calendar_year', 'hub_load_mtpy', 'free_capacity_mtpy']]
+            )
             st.dataframe(display_y_df, width="stretch")
             
         st.divider()
@@ -516,7 +639,12 @@ with tab_opt:
                 "plant_year_contributions": res["plant_year_df"].to_dict(orient="records"),
                 "decision_explanations": [asdict(e) for e in res["explanations"]]
             }
-            res_json = json.dumps(output_data, indent=2, ensure_ascii=False)
+            res_json = json.dumps(
+                output_data,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
             st.download_button("Download JSON Results", data=res_json, file_name="results.json", mime="application/json")
             
         elif export_format == "Excel (.xlsx)":
@@ -539,7 +667,10 @@ with tab_analytics:
         st.info("No results available. Please run the optimization first.")
     else:
         res = st.session_state.run_results
-        py_df = res["plant_year_df"]
+        py_df = res["plant_year_df"].copy()
+        py_df['plant_label'] = py_df.apply(
+            lambda row: f"[{int(row['plant_id'])}] {row['plant_name']}", axis=1
+        )
         ye_df = res["yearly_expanded_df"]
         sys_params = st.session_state.sys_params
         
@@ -548,33 +679,54 @@ with tab_analytics:
         
         col_g1, col_g2 = st.columns(2)
         with col_g1:
-            # Filter to active only for cleaner stacked chart
+            # Plant contributions remain sparse, while the scaffold below
+            # preserves every year in the model horizon, including zero load.
             active_only_df = py_df[py_df['active_in_year'] == True]
+            hub_timeline_df = build_hub_load_chart_data(
+                ye_df,
+                sys_params['annual_hub_capacity_mtpy'],
+            )
+            horizon_years = hub_timeline_df['calendar_year'].tolist()
             
             # Smart X-axis thinning for export
-            total_years = active_only_df['calendar_year'].nunique() if not active_only_df.empty else 1
+            total_years = len(horizon_years) or 1
             yr_step = 5 if total_years > 20 else (2 if total_years > 10 else 1)
             
             # Uniform Hover Logic for Plant Name
-            hover_plant = alt.selection_point(on='mouseover', empty=True, nearest=False, fields=['plant_name'])
+            hover_plant = alt.selection_point(on='mouseover', empty=True, nearest=False, fields=['plant_label'])
             
             # Create base stacked bar chart
             def get_hub_chart(interactive=True):
                 op = alt.condition(hover_plant, alt.value(1.0), alt.value(0.4)) if interactive else alt.value(1.0)
                 # Force X-axis thinning if not interactive (export mode)
                 x_axis = alt.Axis(labelAngle=0) if interactive else alt.Axis(labelAngle=0, labelExpr=f"datum.value % {yr_step} == 0 ? datum.value : ''")
-                return alt.Chart(active_only_df).mark_bar(clip=False).encode(
-                    x=alt.X('calendar_year:O', title='Calendar Year', axis=x_axis),
-                    y=alt.Y('contribution_to_hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
-                    color=alt.Color('plant_name:N', title='Plant Name', scale=plant_color_scale),
-                    opacity=op,
-                    tooltip=['plant_name', 'calendar_year', 'contribution_to_hub_load_mtpy']
+                scaffold = alt.Chart(hub_timeline_df).mark_bar(opacity=0).encode(
+                    x=alt.X(
+                        'calendar_year:O',
+                        title='Calendar Year',
+                        axis=x_axis,
+                        scale=alt.Scale(domain=horizon_years),
+                    ),
+                    y=alt.Y('hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
                 )
+                contributions = alt.Chart(active_only_df).mark_bar(clip=False).encode(
+                    x=alt.X(
+                        'calendar_year:O',
+                        title='Calendar Year',
+                        axis=x_axis,
+                        scale=alt.Scale(domain=horizon_years),
+                    ),
+                    y=alt.Y('contribution_to_hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
+                    color=alt.Color('plant_label:N', title='Plant', scale=plant_color_scale),
+                    opacity=op,
+                    tooltip=['plant_id', 'plant_name', 'calendar_year', 'contribution_to_hub_load_mtpy']
+                )
+                return scaffold + contributions
             
             # Create rule for Annual Hub Capacity limit (Will remain fully opaque and clear)
-            capacity_df = pd.DataFrame({'limit': [sys_params['annual_hub_capacity_mtpy']]})
-            rule_chart = alt.Chart(capacity_df).mark_rule(color='red', strokeDash=[5, 5]).encode(
-                y='limit:Q'
+            rule_chart = alt.Chart(hub_timeline_df).mark_line(color='red', strokeDash=[5, 5]).encode(
+                x=alt.X('calendar_year:O', scale=alt.Scale(domain=horizon_years)),
+                y='limit_mtpy:Q'
             )
             # Layer and display
             chart_hub_ui = apply_universal_chart_formatting((get_hub_chart(True).add_params(hover_plant) + rule_chart).properties(title="Hub Load Contributions by Plant (Stacked)"))
@@ -650,7 +802,7 @@ with tab_analytics:
 
         # --- TABLES SECTION ---
         st.subheader("Yearly Pipeline Dynamics")
-        st.dataframe(ye_df, width="stretch", hide_index=True)
+        st.dataframe(round_numeric_for_display(ye_df), width="stretch", hide_index=True)
         
         st.divider()
         
@@ -659,20 +811,34 @@ with tab_analytics:
         # Toolbar for table
         col_t1, col_t2, col_t3 = st.columns(3)
         with col_t1:
-            plant_options = ["All Plants"] + list(py_df["plant_name"].unique())
-            selected_plant = st.selectbox("Filter by Plant:", plant_options)
+            plant_labels = (
+                py_df[["plant_id", "plant_label"]]
+                .drop_duplicates()
+                .set_index("plant_id")["plant_label"]
+                .to_dict()
+            )
+            plant_options = [None] + list(plant_labels)
+            selected_plant = st.selectbox(
+                "Filter by Plant:",
+                plant_options,
+                format_func=lambda plant_id: "All Plants" if plant_id is None else plant_labels[plant_id],
+            )
         with col_t2:
             # Range slider for years
             min_y = int(py_df["calendar_year"].min())
             max_y = int(py_df["calendar_year"].max())
-            selected_years = st.slider("Filter by Calendar Year Range:", min_value=min_y, max_value=max_y, value=(min_y, max_y))
+            if min_y == max_y:
+                selected_years = (min_y, max_y)
+                st.caption(f"Calendar year: {min_y}")
+            else:
+                selected_years = st.slider("Filter by Calendar Year Range:", min_value=min_y, max_value=max_y, value=(min_y, max_y))
         with col_t3:
             show_inactive = st.checkbox("Show inactive years", value=False)
             
         # Apply filters
         filtered_py_df = py_df.copy()
-        if selected_plant != "All Plants":
-            filtered_py_df = filtered_py_df[filtered_py_df["plant_name"] == selected_plant]
+        if selected_plant is not None:
+            filtered_py_df = filtered_py_df[filtered_py_df["plant_id"] == selected_plant]
             
         filtered_py_df = filtered_py_df[
             (filtered_py_df["calendar_year"] >= selected_years[0]) & 
@@ -682,7 +848,7 @@ with tab_analytics:
         if not show_inactive:
             filtered_py_df = filtered_py_df[filtered_py_df["active_in_year"] == True]
             
-        st.dataframe(filtered_py_df, width="stretch", hide_index=True)
+        st.dataframe(round_numeric_for_display(filtered_py_df), width="stretch", hide_index=True)
 
 # ----------------- Tab 5: Decision Explanations -----------------
 with tab_explain:
@@ -693,6 +859,9 @@ with tab_explain:
          st.info("No results available. Please run the optimization first.")
     else:
          explanations = st.session_state.run_results["explanations"]
+         summary = st.session_state.run_results["summary"]
+         if summary.optimization_status == OptimizationStatus.NO_ALLOWED_STARTS.value:
+             st.info(summary.optimization_message)
          
          # Count summary
          num_selected = sum(1 for e in explanations if e.status == "Selected")
@@ -734,7 +903,7 @@ with tab_explain:
                        st.markdown(f"{c_hub} Passes annual hub capacity alone")
                        st.markdown(f"{c_stor} Passes global storage capacity alone")
                        st.markdown(f"{c_feas} Has feasible start years")
-                       st.markdown(f"{c_sel} Selected in final optimum")
+                       st.markdown(f"{c_sel} Selected in returned schedule")
 
                   with col_b:
                        # 3. Supporting Facts

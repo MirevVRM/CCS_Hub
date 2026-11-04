@@ -1,0 +1,55 @@
+{
+  "defect_id": "CCS-COMB-005",
+  "title": "Non-digitwise Stage 1 loses a positive capture advantage and reports a suboptimal schedule as optimal",
+  "system": {
+    "planning_horizon_y": 1,
+    "start_year": 2025,
+    "annual_hub_capacity_mtpy": 100000.00000002,
+    "cumulative_storage_capacity_mt": 100000000.0,
+    "minimum_connection_time_y": 1,
+    "capture_efficiency": 1.0
+  },
+  "plants": [
+    {
+      "id": 1,
+      "name": "Higher",
+      "co2_flow_mtpy": 50000.00000004,
+      "capture_cost_euro_per_t": 20.0,
+      "remaining_life_y": 1,
+      "max_co2_mt": 50000.00000004
+    },
+    {
+      "id": 2,
+      "name": "Lower",
+      "co2_flow_mtpy": 50000.0,
+      "capture_cost_euro_per_t": 10.0,
+      "remaining_life_y": 1,
+      "max_co2_mt": 50000.0
+    }
+  ],
+  "manual_reasoning": {
+    "both_selected_capture_mt": "100000.00000004",
+    "capacity_mtpy": "100000.00000002",
+    "both_selected_excess_mt": "0.00000002",
+    "higher_only_capture_mt": "50000.00000004",
+    "lower_only_capture_mt": "50000",
+    "stage1_advantage_mt": "0.00000004"
+  },
+  "expected": {
+    "status": "optimal",
+    "selected_plant_ids": [1],
+    "total_captured_co2_mt": "50000.00000004",
+    "total_capture_cost_euro": "1000000000000.8"
+  },
+  "actual": {
+    "status": "optimal",
+    "selected_plant_ids": [2],
+    "total_captured_co2_mt": "50000",
+    "total_capture_cost_euro": "500000000000",
+    "capture_conditioning": "scaled_float_with_exact_recovery",
+    "solver_calls": 3
+  },
+  "repeatability": "3/3 failures for capacity and 3/3 failures for the mirrored storage constraint",
+  "order_sensitivity": "Higher-first fails; the same unique mathematical optimum passes when the plant rows are reversed",
+  "independent_oracle": "Exhaustive Decimal enumeration; production optimizer is not used to compute expected values"
+}
