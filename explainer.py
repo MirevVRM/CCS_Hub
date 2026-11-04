@@ -55,10 +55,40 @@ def generate_explanations(plants: List[Plant],
     with localcontext() as context:
         context.prec = 100
         free_by_year = {year: hub_limit for year in yearly_expanded_df["calendar_year"]}
+        storage_free = storage_limit
         for result in opt_results:
             if result.selected:
                 for year in range(result.start_calendar_year, result.start_calendar_year + result.active_years):
                     free_by_year[year] -= model_data.captured_co2_mtpy_decimal[result.plant_id]
+                storage_free -= model_data.captured_co2_if_started_decimal[
+                    (result.plant_id, result.start_year_index)
+                ]
+
+    def start_index(calendar_year: int) -> int:
+        return calendar_year - sys_params.start_year + 1
+
+    def blocking_limits(
+        plant_id: int,
+        years: range,
+        extra_storage: Decimal,
+    ) -> list[str]:
+        """Exact limits exceeded by adding capture in ``years`` to the schedule."""
+        annual = model_data.captured_co2_mtpy_decimal[plant_id]
+        limits = []
+        if any(free_by_year[year] < annual for year in years):
+            limits.append("annual hub capacity")
+        if storage_free < extra_storage:
+            limits.append("cumulative storage capacity")
+        return limits
+
+    def describe_blocks(blocks: dict[int, list[str]]) -> str:
+        by_limit: dict[str, list[int]] = {}
+        for year, limits in blocks.items():
+            for limit in limits:
+                by_limit.setdefault(limit, []).append(year)
+        return "; ".join(
+            f"{limit} for start year(s) {years}" for limit, years in by_limit.items()
+        )
     
     # Create a quick lookup for results
     result_dict = {res.plant_id: res for res in opt_results}
@@ -133,22 +163,46 @@ def generate_explanations(plants: List[Plant],
                 else:
                     exp.explanation_text = "Plant was selected and started at the earliest feasible year. There were no conflicting constraints blocking early connection."
             else:
-                # Need to check why it was delayed
-                blocked_years = []
+                # Starting earlier only adds the years before the selected
+                # start (the end year is fixed by life/horizon), so check
+                # those years and the extra storage they would need.
+                selected_capture = model_data.captured_co2_if_started_decimal[
+                    (plant.id, start_index(actual_start))
+                ]
+                blocks: dict[int, list[str]] = {}
+                unblocked: list[int] = []
                 for y in theoretical_allowed_starts:
                     if y >= actual_start:
                         break
-                    if any(free_by_year[year] < annual_exact for year in range(y, actual_start)):
-                         blocked_years.append(y)
-                
-                exp.blocked_earlier_years = blocked_years
-                
-                if blocked_years:
-                     exp.explanation_text = f"With the other connections held fixed, starting in {blocked_years} would exceed annual hub capacity before the selected start in {actual_start}."
-                     exp.reason_type = "exact_in_current_schedule"
+                    with localcontext() as context:
+                        context.prec = 100
+                        extra_storage = (
+                            model_data.captured_co2_if_started_decimal[(plant.id, start_index(y))]
+                            - selected_capture
+                        )
+                    limits = blocking_limits(plant.id, range(y, actual_start), extra_storage)
+                    if limits:
+                        blocks[y] = limits
+                    else:
+                        unblocked.append(y)
+
+                exp.blocked_earlier_years = sorted(blocks)
+
+                if blocks and not unblocked:
+                    exp.explanation_text = (
+                        f"With the other connections held fixed, every earlier feasible start "
+                        f"would exceed a limit before the selected start in {actual_start}: "
+                        f"{describe_blocks(blocks)}."
+                    )
+                    exp.reason_type = "exact_in_current_schedule"
                 else:
-                     exp.explanation_text = f"The returned schedule starts this plant in {actual_start}. Annual hub capacity alone does not explain the delay."
-                     exp.reason_type = "inferred"
+                    exp.explanation_text = (
+                        f"The returned schedule starts this plant in {actual_start}. With the other "
+                        f"connections held fixed, it could also start in {unblocked} without "
+                        "exceeding annual hub capacity or cumulative storage; the delay is not "
+                        "explained by these limits (the schedule may not be proven optimal)."
+                    )
+                    exp.reason_type = "inferred"
                      
             explanations.append(exp)
             
@@ -172,13 +226,40 @@ def generate_explanations(plants: List[Plant],
                 blocked_earlier_years=[]
             )
             
-            # Why was it rejected?
-            if total_storage_remaining < min_storage_needed:
-                exp.reason_type = "inferred"
-                exp.explanation_text = f"The plant had {len(theoretical_allowed_starts)} feasible start options but was not included. The global Cumulative Storage Capacity was nearly exhausted, and this plant likely lost its place to a more cost-effective combination of competitors."
+            # Why was it not selected? Check every individually feasible
+            # start exactly against the returned schedule.
+            blocks = {}
+            fitting: list[int] = []
+            for y in theoretical_allowed_starts:
+                key = (plant.id, start_index(y))
+                years = range(y, y + model_data.active_years_if_started[key])
+                limits = blocking_limits(
+                    plant.id,
+                    years,
+                    model_data.captured_co2_if_started_decimal[key],
+                )
+                if limits:
+                    blocks[y] = limits
+                else:
+                    fitting.append(y)
+            option_count = len(theoretical_allowed_starts)
+            if not fitting:
+                exp.reason_type = "exact_in_current_schedule"
+                exp.explanation_text = (
+                    f"The plant had {option_count} individually feasible start option(s), but "
+                    "with the selected connections held fixed every one of them would exceed a "
+                    f"limit: {describe_blocks(blocks)}. Captured CO2 is maximized first and "
+                    "cost only decides between equal-capture schedules, so the plant did not "
+                    "fit into the selected maximum-capture combination."
+                )
             else:
                 exp.reason_type = "inferred"
-                exp.explanation_text = f"The plant had {len(theoretical_allowed_starts)} individually feasible start options. It was not selected in the returned schedule."
+                exp.explanation_text = (
+                    f"The plant had {option_count} individually feasible start option(s) and "
+                    f"could still be added starting in {fitting} without exceeding annual hub "
+                    "capacity or cumulative storage. It was not selected in the returned "
+                    "schedule, which may not be proven capture-optimal."
+                )
                 
             explanations.append(exp)
 

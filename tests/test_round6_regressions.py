@@ -8,8 +8,14 @@ from unittest.mock import patch
 import pulp
 
 import optimizer
+from analytics import build_result_analytics
 from models import Plant, SystemParameters
-from optimizer import OptimizationStatus, prepare_model_data, solve_optimization
+from optimizer import (
+    OptimizationStatus,
+    generate_results,
+    prepare_model_data,
+    solve_optimization,
+)
 
 
 def _plant(plant_id: int, name: str, flow: float, cost: float, life: int) -> Plant:
@@ -144,6 +150,54 @@ class EarlierStartTieBreakTests(unittest.TestCase):
         self.assertEqual(min(start for _, start in selected), 1)
         self.assertAlmostEqual(outcome.diagnostics["final_capture_mt"], 72.0)
         self.assertEqual(outcome.diagnostics["earlier_start_score"], 18)
+
+
+def _explanations(model, solution):
+    plant_results, yearly_results, summary = generate_results(model, solution)
+    *_, explanations = build_result_analytics(model, plant_results, yearly_results, summary)
+    return {explanation.plant_id: explanation for explanation in explanations}
+
+
+class DecisionExplanationTests(unittest.TestCase):
+    def test_storage_driven_delay_and_rejection_are_explained_exactly(self):
+        # C (6 Mt/y) fills 60 Mt from 2025; A can only add 10 Mt at the end,
+        # so it is delayed to 2033 by storage, and B cannot fit at all.
+        model = prepare_model_data(
+            [
+                _plant(1, "A", 5.0, 10.0, 50),
+                _plant(2, "B", 4.0, 20.0, 50),
+                _plant(3, "C", 6.0, 5.0, 50),
+            ],
+            SystemParameters(10, 2025, 100.0, 70.0, 1, 1.0),
+        )
+        with redirect_stdout(io.StringIO()):
+            outcome = solve_optimization(model)
+        self.assertEqual(outcome.status, OptimizationStatus.OPTIMAL, outcome.diagnostics)
+        explanations = _explanations(model, outcome.solution)
+
+        delayed = explanations[1]
+        self.assertEqual(delayed.status, "Selected")
+        self.assertEqual(delayed.actual_selected_start, 2033)
+        self.assertEqual(delayed.reason_type, "exact_in_current_schedule")
+        self.assertIn("cumulative storage capacity", delayed.explanation_text)
+        self.assertEqual(delayed.blocked_earlier_years, list(range(2025, 2033)))
+
+        rejected = explanations[2]
+        self.assertEqual(rejected.status, "Not Selected")
+        self.assertEqual(rejected.reason_type, "exact_in_current_schedule")
+        self.assertIn("cumulative storage capacity", rejected.explanation_text)
+        self.assertNotIn("cost-effective", rejected.explanation_text)
+
+    def test_unselected_plant_that_still_fits_is_reported_as_such(self):
+        model = prepare_model_data(
+            [_plant(1, "A", 1.0, 10.0, 5)],
+            SystemParameters(5, 2025, 10.0, 100.0, 1, 1.0),
+        )
+        empty = {key: 0.0 for key in model.allowed_starts}
+        explanation = _explanations(model, empty)[1]
+        self.assertEqual(explanation.status, "Not Selected")
+        self.assertEqual(explanation.reason_type, "inferred")
+        self.assertIn("could still be added", explanation.explanation_text)
 
 
 if __name__ == "__main__":
