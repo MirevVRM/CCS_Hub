@@ -360,5 +360,33 @@ class BestVerifiedFallbackTests(unittest.TestCase):
         self.assertEqual(outcome.diagnostics["final_capture_mt"], 5.0)
 
 
+class EnumerationAndCliTests(unittest.TestCase):
+    def test_fully_evaluated_enumeration_counts_as_proven(self):
+        model = prepare_model_data(
+            [_plant(1, "A", 1.0, 10.0, 3), _plant(2, "B", 1.0, 20.0, 3)],
+            SystemParameters(3, 2025, 10.0, 100.0, 1, 1.0),
+        )
+        with patch("optimizer.monotonic", return_value=10.0):
+            solution, completed = optimizer._enumerate_exact_stage1(model, deadline=1.0)
+        self.assertTrue(completed)
+        self.assertEqual(sum(solution.values()), 2.0)
+
+    def test_cli_refuses_existing_output_before_solving(self):
+        import main
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "out.json"
+            target.write_text("keep", encoding="utf-8")
+            with (
+                patch("main.solve_optimization") as solve,
+                redirect_stdout(io.StringIO()),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                code = main.main(["--output", str(target)])
+            self.assertEqual(code, main.EXIT_OUTPUT_ERROR)
+            solve.assert_not_called()
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -427,7 +427,6 @@ def _enumerate_exact_stage1(
     best_selected: Tuple[Tuple[int, int], ...] = ()
     completed = True
     checked_assignments = 0
-    last_deadline_check_at = 0
 
     for checked_assignments, assignment in enumerate(
         itertools.product(*choices),
@@ -439,7 +438,6 @@ def _enumerate_exact_stage1(
             % EXACT_STAGE1_DEADLINE_CHECK_INTERVAL
             == 0
         ):
-            last_deadline_check_at = checked_assignments - 1
             if monotonic() >= deadline:
                 completed = False
                 break
@@ -462,13 +460,9 @@ def _enumerate_exact_stage1(
             best_capture = capture
             best_selected = selected
 
-    if (
-        completed
-        and last_deadline_check_at != checked_assignments
-        and monotonic() >= deadline
-    ):
-        completed = False
-
+    # Reaching the end of the product means every schedule was evaluated, so
+    # the proof is complete even if the deadline passed during the final
+    # batch (that overrun is bounded by EXACT_STAGE1_DEADLINE_CHECK_INTERVAL).
     solution = {
         key: float(key in best_selected)
         for key in model_data.allowed_starts
