@@ -1364,6 +1364,47 @@ def solve_optimization(
             diagnostics=combined,
         )
 
+    def stage2_failure_fallback(
+        solution: Dict[Tuple[int, int], float],
+        termination: SolverTermination,
+        *,
+        pass_name: str,
+        fallback_name: str,
+        diagnostics: Dict[str, object],
+    ) -> OptimizationOutcome:
+        """Return a verified schedule when a Stage 2 solve cannot be used.
+
+        Stage 1 is already proven, so ``solution`` satisfies the Stage 2 model.
+        CBC answers such as ``infeasible`` are therefore numerical failures and
+        must not be reported to the user as an infeasible scenario.
+        """
+
+        if termination.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
+            message = (
+                f"The incumbent of {pass_name} failed exact verification; "
+                f"{fallback_name} is returned, but minimum cost was not proven."
+            )
+        elif deadline_exhausted and termination.status == OptimizationStatus.NO_SOLUTION:
+            message = (
+                f"Overall solver time budget was exhausted during {pass_name}; "
+                f"{fallback_name} is returned, but minimum cost was not proven."
+            )
+        else:
+            message = (
+                f"CBC reported '{termination.status.value}' in {pass_name} "
+                f"although {fallback_name} satisfies that model; it is returned, "
+                "but minimum cost was not proven."
+            )
+        return deadline_fallback(
+            solution,
+            stage=2,
+            message=message,
+            diagnostics={
+                **diagnostics,
+                "solver_reported_status": termination.status.value,
+            },
+        )
+
     if not model_data.allowed_starts:
         message = format_presolve_reasons(model_data)
         log(message)
@@ -1543,7 +1584,9 @@ def solve_optimization(
                     "final_cost_euro": incumbent_cost,
                 }
             )
-        elif deadline_exhausted and stage1_partial_solution is not None:
+        elif stage1_partial_solution is not None:
+            # Earlier digits were proven; their verified schedule remains a
+            # valid incumbent whatever stopped the next digit solve.
             incumbent = stage1_partial_solution
             invariant_error = _solution_invariant_error(model_data, incumbent)
             if invariant_error is not None:
@@ -1559,16 +1602,26 @@ def solve_optimization(
                 model_data,
                 incumbent,
             )
+            if deadline_exhausted:
+                message = (
+                    "Overall solver time budget was exhausted during exact "
+                    "digitwise Stage 1; a feasible incumbent is returned, "
+                    "but maximum capture was not proven."
+                )
+            else:
+                message = (
+                    f"CBC reported '{termination1.status.value}' during exact "
+                    "digitwise Stage 1 although the model is always feasible; "
+                    "the last verified incumbent is returned, but maximum "
+                    "capture was not proven."
+                )
             diagnostics.update(
                 {
-                    "message": (
-                        "Overall solver time budget was exhausted during exact "
-                        "digitwise Stage 1; a feasible incumbent is returned, "
-                        "but maximum capture was not proven."
-                    ),
+                    "message": message,
                     "solver_status": (
                         OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL.value
                     ),
+                    "solver_reported_status": termination1.status.value,
                     "final_capture_mt": incumbent_capture,
                     "final_cost_euro": incumbent_cost,
                 }
@@ -1576,6 +1629,29 @@ def solve_optimization(
             return finish(
                 OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL,
                 solution=incumbent,
+                diagnostics=diagnostics,
+            )
+        elif termination1.status in {
+            OptimizationStatus.INFEASIBLE,
+            OptimizationStatus.UNBOUNDED,
+        }:
+            # Every plant is optional and every binary is bounded, so the
+            # empty schedule is feasible and the objective is finite. Such a
+            # CBC answer is a numerical failure, not a property of the input.
+            diagnostics.update(
+                {
+                    "message": (
+                        f"CBC reported '{termination1.status.value}' at Stage 1, "
+                        "but this model is always feasible and bounded (the "
+                        "empty schedule satisfies every constraint). This is a "
+                        "solver numerical failure, not an infeasible scenario."
+                    ),
+                    "solver_status": OptimizationStatus.NUMERICAL_ERROR.value,
+                    "solver_reported_status": termination1.status.value,
+                }
+            )
+            return finish(
+                OptimizationStatus.NUMERICAL_ERROR,
                 diagnostics=diagnostics,
             )
         return finish(
@@ -1662,7 +1738,6 @@ def solve_optimization(
             f"solution={coarse_termination.pulp_solution_status})"
         )
         if coarse_termination.status != OptimizationStatus.OPTIMAL:
-            incumbent = None
             diagnostics = _termination_diagnostics(coarse_termination, 2)
             diagnostics["stage1_optimum_mt"] = stage1_optimum
             diagnostics["cost_conditioning"] = "coarse_upper_bound"
@@ -1677,7 +1752,6 @@ def solve_optimization(
                     )
                     and _solution_invariant_error(model_data, candidate) is None
                 ):
-                    incumbent = candidate
                     diagnostics.update(
                         {
                             "message": (
@@ -1688,41 +1762,16 @@ def solve_optimization(
                             "final_cost_euro": candidate_cost,
                         }
                     )
-                else:
-                    diagnostics.update(
-                        {
-                            "message": (
-                                "Stage 2 conditioning incumbent did not preserve "
-                                "the proven Stage 1 target."
-                            ),
-                            "solver_status": OptimizationStatus.NO_SOLUTION.value,
-                        }
-                    )
                     return finish(
-                        OptimizationStatus.NO_SOLUTION,
+                        OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL,
+                        solution=candidate,
                         diagnostics=diagnostics,
                     )
-            elif (
-                coarse_termination.status == OptimizationStatus.NO_SOLUTION
-                and deadline_exhausted
-            ):
-                return deadline_fallback(
-                    stage1_solution,
-                    stage=2,
-                    message=(
-                        "Overall solver time budget was exhausted before Stage 2 "
-                        "could prove the minimum cost; the proven Stage 1 schedule "
-                        "is returned as a feasible incumbent."
-                    ),
-                    diagnostics={
-                        **diagnostics,
-                        "stage1_optimum_mt": stage1_optimum,
-                        "cost_conditioning": "coarse_upper_bound",
-                    },
-                )
-            return finish(
-                coarse_termination.status,
-                solution=incumbent,
+            return stage2_failure_fallback(
+                stage1_solution,
+                coarse_termination,
+                pass_name="the Stage 2 conditioning pass",
+                fallback_name="the proven Stage 1 schedule",
                 diagnostics=diagnostics,
             )
 
@@ -1855,9 +1904,9 @@ def solve_optimization(
         f"(PuLP={termination2.pulp_status}, solution={termination2.pulp_solution_status})"
     )
     if termination2.status != OptimizationStatus.OPTIMAL:
-        incumbent = None
         diagnostics = _termination_diagnostics(termination2, 2)
         diagnostics["stage1_optimum_mt"] = stage1_optimum
+        diagnostics["cost_conditioning"] = cost_conditioning
         if termination2.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
             candidate = _extract_solution(model_data, decisions2)
             candidate_capture, candidate_cost = _evaluate_solution(model_data, candidate)
@@ -1869,7 +1918,6 @@ def solve_optimization(
                 )
                 and _solution_invariant_error(model_data, candidate) is None
             ):
-                incumbent = candidate
                 diagnostics.update(
                     {
                         "message": (
@@ -1880,38 +1928,16 @@ def solve_optimization(
                         "final_cost_euro": candidate_cost,
                     }
                 )
-            else:
-                diagnostics.update(
-                    {
-                        "message": "Stage 2 incumbent did not preserve the proven Stage 1 target.",
-                        "solver_status": OptimizationStatus.NO_SOLUTION.value,
-                    }
-                )
                 return finish(
-                    OptimizationStatus.NO_SOLUTION,
+                    OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL,
+                    solution=candidate,
                     diagnostics=diagnostics,
                 )
-        elif (
-            termination2.status == OptimizationStatus.NO_SOLUTION
-            and deadline_exhausted
-        ):
-            return deadline_fallback(
-                stage2_fallback_solution,
-                stage=2,
-                message=(
-                    "Overall solver time budget was exhausted during Stage 2; "
-                    "the best previously verified maximum-capture schedule is "
-                    "returned, but minimum cost was not proven."
-                ),
-                diagnostics={
-                    **diagnostics,
-                    "stage1_optimum_mt": stage1_optimum,
-                    "cost_conditioning": cost_conditioning,
-                },
-            )
-        return finish(
-            termination2.status,
-            solution=incumbent,
+        return stage2_failure_fallback(
+            stage2_fallback_solution,
+            termination2,
+            pass_name="Stage 2",
+            fallback_name="the best previously verified maximum-capture schedule",
             diagnostics=diagnostics,
         )
 
