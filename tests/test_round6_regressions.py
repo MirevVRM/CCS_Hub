@@ -123,5 +123,28 @@ class FalseInfeasibilityTests(unittest.TestCase):
         )
 
 
+class EarlierStartTieBreakTests(unittest.TestCase):
+    def test_tie_break_does_not_prefer_fewer_plants(self):
+        # Equal capture (72 Mt) and equal unit cost: {A@1, B@3} vs {C@3}.
+        # The old "minimize sum of start indices" chose C@3 (sum 3 < 4),
+        # i.e. a later first connection. Plant-years prefer A from 2025.
+        model = prepare_model_data(
+            [
+                _plant(1, "A", 4.0, 10.0, 50),
+                _plant(2, "B", 4.0, 10.0, 50),
+                _plant(3, "C", 9.0, 10.0, 50),
+            ],
+            SystemParameters(10, 2025, 100.0, 72.0, 1, 1.0),
+        )
+        with redirect_stdout(io.StringIO()):
+            outcome = solve_optimization(model)
+        self.assertEqual(outcome.status, OptimizationStatus.OPTIMAL, outcome.diagnostics)
+        selected = {key for key, value in outcome.solution.items() if value > 0.5}
+        self.assertEqual({plant_id for plant_id, _ in selected}, {1, 2})
+        self.assertEqual(min(start for _, start in selected), 1)
+        self.assertAlmostEqual(outcome.diagnostics["final_capture_mt"], 72.0)
+        self.assertEqual(outcome.diagnostics["earlier_start_score"], 18)
+
+
 if __name__ == "__main__":
     unittest.main()

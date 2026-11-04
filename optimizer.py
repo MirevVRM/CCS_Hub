@@ -711,6 +711,23 @@ def _add_exact_capture_target(
         )
 
 
+def _earlier_start_weight(model_data: ModelData, key: Tuple[int, int]) -> int:
+    """Stage 3 weight of a start: years from the start to the horizon end."""
+    return model_data.sys.planning_horizon_y + 1 - key[1]
+
+
+def earlier_start_score(
+    model_data: ModelData,
+    solution: Dict[Tuple[int, int], float],
+) -> int:
+    """Stage 3 objective value (larger is better) of a binary schedule."""
+    return sum(
+        _earlier_start_weight(model_data, key)
+        for key in model_data.allowed_starts
+        if solution.get(key, 0.0) > 0.5
+    )
+
+
 def _cost_expression(model_data: ModelData, decisions):
     """Return a coarse monetary objective used only to obtain a safe upper bound."""
     return pulp.lpSum(
@@ -1997,10 +2014,15 @@ def solve_optimization(
             },
         )
 
-    stage3 = pulp.LpProblem("Tie_Break_Earlier_Start", pulp.LpMinimize)
+    # Earlier-start preference: maximize connected plant-years inside the
+    # horizon, i.e. sum(horizon + 1 - start_index) over selected plants.
+    # Unlike minimizing the plain sum of start indices, this never rewards
+    # a schedule merely for connecting fewer plants.
+    stage3 = pulp.LpProblem("Tie_Break_Earlier_Start", pulp.LpMaximize)
     decisions3 = _decision_variables(model_data, "stage3")
     start_sum3 = pulp.lpSum(
-        decisions3[key] * key[1] for key in cost_objective.weights
+        decisions3[key] * _earlier_start_weight(model_data, key)
+        for key in cost_objective.weights
     )
     if digitwise_cost:
         cost_digits3 = _add_cost_digit_constraints(
@@ -2120,6 +2142,8 @@ def solve_optimization(
             "final_capture_mt": final_capture,
             "final_cost_euro": final_cost,
             "stage3_status": stage3_status,
+            "stage3_objective": "max_connected_plant_years",
+            "earlier_start_score": earlier_start_score(model_data, final_solution),
             "stage3_pulp_status": termination3.pulp_status,
             "stage3_pulp_solution_status": termination3.pulp_solution_status,
             "message": message,
