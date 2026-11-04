@@ -25,7 +25,7 @@ The lexicographic priority order is unchanged: maximum captured CO₂ (zero tole
 
 `python -m unittest discover -s tests`: 75 tests, all passing (previously 64 tests with 2 errors on a cp1251 console). CLI smoke test on `cases/case_2.xlsx`: exit code 0.
 
-## Follow-ups
+## Follow-ups (done)
 
-- Russian documentation (`RU/`) still describes the older GitHub version.
-- `cases/results_for_case_2/` contains results of the older model and should be regenerated.
+- Russian documentation moved from `RU/` to `docs/ru/` and rewritten from the current English documents.
+- `cases/results_for_case_2/` regenerated with the current model through the UI export path; the schedule, capture and cost are unchanged.

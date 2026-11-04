@@ -13,6 +13,7 @@ The model enforces annual hub capacity, cumulative storage capacity, remaining p
 ## Documentation
 
 - [User manual](docs/reference/USER_MANUAL.md)
+- Russian documentation / документация на русском: [README](docs/ru/README.md), [руководство пользователя](docs/ru/USER_MANUAL.md), [логика оптимизации](docs/ru/OPTIMIZATION_LOGIC.md)
 - [Optimization logic](docs/reference/OPTIMIZATION_LOGIC.md)
 - [Previous audit closure](docs/audit/AUDIT_CLOSURE.md)
 - [CCS-COMB-001 remediation report](docs/development/DEVELOPMENT_REPORT_CCS_COMB_001.md)

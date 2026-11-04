@@ -6,6 +6,12 @@
 - [Optimization logic](reference/OPTIMIZATION_LOGIC.md)
 - [Future improvements](reference/FUTURE_IMPROVEMENTS.md)
 
+## Документация на русском
+
+- [README](ru/README.md)
+- [Руководство пользователя](ru/USER_MANUAL.md)
+- [Логика оптимизации](ru/OPTIMIZATION_LOGIC.md)
+
 ## Audit
 
 - [Previous audit closure](audit/AUDIT_CLOSURE.md)
