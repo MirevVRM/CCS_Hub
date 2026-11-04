@@ -133,9 +133,11 @@ Every plant is optional and every decision is binary, so the model is always fea
 
 - if CBC returns such an answer during digitwise Stage 1 after at least one digit was proven, the verified partial incumbent is returned as `feasible_not_proven_optimal`;
 - without such an incumbent the result is `numerical_error`, or `no_solution` when the time budget is exhausted (a time-limited CBC run can label itself `Infeasible`);
-- after Stage 1 is proven, any Stage 2 or conditioning failure (including a solver error or an incumbent that fails exact verification) returns the best verified maximum-capture schedule as `feasible_not_proven_optimal`.
+- after Stage 1 is proven, any Stage 2 or conditioning failure (including a solver error, an incumbent that fails exact verification, an integer cost mismatch or a capture shortfall) returns the best verified maximum-capture schedule as `feasible_not_proven_optimal`.
 
-The original CBC answer is kept in `solver_reported_status`, and a solver error message is appended to `message`. If Stage 2 was proven but Stage 3 cannot run or finish, the proven Stage 2 schedule is returned as `feasible_not_proven_optimal` with the tie-break explicitly marked unproven. Material annual-capacity or storage violations are never returned as solutions. Only tiny negative representation noise is clamped; a positive unused capacity/storage value is preserved.
+Whenever a result is not proven, every fallback compares all schedules already verified in the workflow (the CBC incumbent, the Stage 1 partial incumbent, the proven Stage 1 schedule, the conditioning solution and earlier Stage 2 digit solutions) and returns the one with the highest capture, then the lowest exact cost. An exact enumeration that has evaluated every schedule counts as proven even if the deadline passed during its final batch.
+
+The original CBC answer is kept in `solver_reported_status`, and a solver error message is appended to `message`. If Stage 2 was proven but Stage 3 cannot run or finish, the proven Stage 2 schedule is returned as `feasible_not_proven_optimal` with the tie-break explicitly marked unproven. Material annual-capacity or storage violations are never returned as solutions. Result totals, yearly hub load, free capacity and storage used/remaining are accumulated with `Decimal` from the model's exact values and converted to float once, so an exactly full storage reports `0` and the summary and yearly tables agree.
 
 ## 6. Result and emissions semantics
 
