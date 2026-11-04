@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from decimal import Decimal, localcontext
 from typing import List, Tuple
 
 import pandas as pd
@@ -44,11 +45,29 @@ def build_result_analytics(
     List[DecisionExplanation],
 ]:
     yearly_df = pd.DataFrame([asdict(result) for result in yearly_results])
-    yearly_df["cumulative_storage_used_mt"] = yearly_df["hub_load_mtpy"].cumsum()
-    yearly_df["storage_remaining_mt"] = (
-        model_data.sys.cumulative_storage_capacity_mt
-        - yearly_df["cumulative_storage_used_mt"]
-    ).clip(lower=0.0)
+    # Accumulate exactly: a float cumsum left +/-1e-9 Mt noise, so a full
+    # storage showed a small positive remainder here but a negative one in
+    # the summary.
+    storage_limit = Decimal(str(model_data.sys.cumulative_storage_capacity_mt))
+    cumulative_used: list[float] = []
+    storage_remaining: list[float] = []
+    with localcontext() as context:
+        context.prec = 100
+        used = Decimal(0)
+        for year in yearly_results:
+            for result in plant_results:
+                if (
+                    result.selected
+                    and result.start_year_index is not None
+                    and result.start_year_index
+                    <= year.year_index
+                    < result.start_year_index + result.active_years
+                ):
+                    used += model_data.captured_co2_mtpy_decimal[result.plant_id]
+            cumulative_used.append(float(used))
+            storage_remaining.append(float(max(storage_limit - used, Decimal(0))))
+    yearly_df["cumulative_storage_used_mt"] = cumulative_used
+    yearly_df["storage_remaining_mt"] = storage_remaining
 
     source_by_id = {plant.id: plant for plant in model_data.plants}
     flat_rows = []

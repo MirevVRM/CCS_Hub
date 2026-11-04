@@ -42,10 +42,6 @@ CO2_CONSTRAINT_TARGET_MAX_ACTIVITY = 10_000_000.0
 # from validated inputs. CBC feasibility tolerance is handled by recovery cuts
 # and never authorizes a loss of the proven Stage 1 capture objective.
 LEXICOGRAPHIC_CAPTURE_TOLERANCE_MT = Decimal(0)
-# Exact physical digit rows enforce strict right-hand sides. This fixed
-# post-solve allowance handles only binary64 result reconstruction noise and is
-# 0.0002 t: five times below the minimum supported 0.001 t quantity.
-CO2_CONSTRAINT_ABS_TOLERANCE_MT = 2e-10
 # A normalized monetary objective is used only to obtain a feasible upper
 # bound when the complete exact-integer objective is too wide for binary64.
 # It is never accepted as proof of the minimum monetary cost.
@@ -2090,8 +2086,11 @@ def generate_results(
         if value is not None and value > 0.5
     }
     plant_results: List[PlantOptResult] = []
-    total_captured = 0.0
-    total_cost = 0.0
+    # Totals are accumulated exactly and converted to float once. Summing
+    # binary64 values made an exactly full storage show a remaining of
+    # -9e-10 Mt (used > limit) at large magnitudes.
+    total_captured_decimal = Decimal(0)
+    total_cost_decimal = Decimal(0)
 
     for plant in model_data.plants:
         operating_years = min(plant.remaining_life_y, model_data.sys.planning_horizon_y)
@@ -2119,8 +2118,10 @@ def generate_results(
                 cumulative_residual_co2_mt=cumulative_residual,
                 total_capture_cost_euro=capture_cost,
             )
-            total_captured += cumulative_captured
-            total_cost += capture_cost
+            with localcontext() as context:
+                context.prec = 100
+                total_captured_decimal += model_data.captured_co2_if_started_decimal[decision]
+                total_cost_decimal += model_data.capture_cost_if_started_decimal[decision]
         else:
             result = PlantOptResult(
                 plant_id=plant.id,
@@ -2138,43 +2139,38 @@ def generate_results(
             )
         plant_results.append(result)
 
+    annual_capacity_decimal = Decimal(str(model_data.sys.annual_hub_capacity_mtpy))
+    storage_capacity_decimal = Decimal(str(model_data.sys.cumulative_storage_capacity_mt))
     yearly_results: List[YearlyOptResult] = []
     for year_index in range(1, model_data.sys.planning_horizon_y + 1):
-        hub_load = 0.0
-        for plant_id, start_index in assigned_starts.items():
-            active_years = model_data.active_years_if_started[(plant_id, start_index)]
-            if start_index <= year_index <= start_index + active_years - 1:
-                hub_load += model_data.captured_co2_mtpy[plant_id]
-        if (
-            hub_load > model_data.sys.annual_hub_capacity_mtpy
-            and hub_load - model_data.sys.annual_hub_capacity_mtpy
-            <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
-        ):
-            hub_load = model_data.sys.annual_hub_capacity_mtpy
-        free_capacity = model_data.sys.annual_hub_capacity_mtpy - hub_load
-        if (
-            free_capacity < 0.0
-            and abs(free_capacity)
-            <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
-        ):
-            free_capacity = 0.0
+        with localcontext() as context:
+            context.prec = 100
+            hub_load_decimal = Decimal(0)
+            for plant_id, start_index in assigned_starts.items():
+                active_years = model_data.active_years_if_started[(plant_id, start_index)]
+                if start_index <= year_index <= start_index + active_years - 1:
+                    hub_load_decimal += model_data.captured_co2_mtpy_decimal[plant_id]
+            free_capacity_decimal = annual_capacity_decimal - hub_load_decimal
         yearly_results.append(
             YearlyOptResult(
                 year_index=year_index,
                 calendar_year=model_data.sys.start_year + year_index - 1,
-                hub_load_mtpy=hub_load,
-                free_capacity_mtpy=free_capacity,
+                hub_load_mtpy=float(hub_load_decimal),
+                free_capacity_mtpy=float(free_capacity_decimal),
             )
         )
 
-    average_cost = total_cost / (total_captured * 1_000_000) if total_captured else None
-    storage_remaining = model_data.sys.cumulative_storage_capacity_mt - total_captured
-    if (
-        storage_remaining < 0.0
-        and abs(storage_remaining)
-        <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
-    ):
-        storage_remaining = 0.0
+    with localcontext() as context:
+        context.prec = 100
+        storage_remaining_decimal = storage_capacity_decimal - total_captured_decimal
+        average_cost = (
+            float(total_cost_decimal / (total_captured_decimal * Decimal(1_000_000)))
+            if total_captured_decimal
+            else None
+        )
+    total_captured = float(total_captured_decimal)
+    total_cost = float(total_cost_decimal)
+    storage_remaining = float(storage_remaining_decimal)
     status_value = (
         optimization_status.value
         if isinstance(optimization_status, OptimizationStatus)

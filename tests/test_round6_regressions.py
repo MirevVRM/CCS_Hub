@@ -276,5 +276,25 @@ class StreamlitReasonDisplayTests(unittest.TestCase):
         self.assertEqual(efficiency.value, 0.925)
 
 
+class ExactResultTotalsTests(unittest.TestCase):
+    def test_exactly_full_large_storage_reports_zero_remaining(self):
+        # Three ~55,000 Mt/y plants whose exact cumulative capture equals the
+        # storage limit; binary64 summation used to report used > limit.
+        flows = (58320.0107, 54837.2202, 53571.0022)
+        model = prepare_model_data(
+            [_plant(index, f"P{index}", flow, 10.0, 30) for index, flow in enumerate(flows, 1)],
+            SystemParameters(30, 2025, 1_000_000.0, 5001846.993, 1, 1.0),
+        )
+        with redirect_stdout(io.StringIO()):
+            outcome = solve_optimization(model)
+        self.assertEqual(outcome.status, OptimizationStatus.OPTIMAL, outcome.diagnostics)
+        plant_results, yearly_results, summary = generate_results(model, outcome.solution)
+        self.assertEqual(summary.storage_remaining_mt, 0.0)
+        self.assertEqual(summary.storage_used_mt, 5001846.993)
+        *_, yearly_df, _ = build_result_analytics(model, plant_results, yearly_results, summary)
+        self.assertEqual(yearly_df["storage_remaining_mt"].iloc[-1], 0.0)
+        self.assertEqual(yearly_df["cumulative_storage_used_mt"].iloc[-1], 5001846.993)
+
+
 if __name__ == "__main__":
     unittest.main()
