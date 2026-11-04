@@ -66,6 +66,15 @@ def main(argv: list[str] | None = None) -> int:
     input_path = Path(args.input)
     output_path = Path(args.output)
 
+    if output_path.exists() and not args.force:
+        # Fail before a possibly long optimization; the atomic exclusive
+        # write below still guards against a file created meanwhile.
+        print(
+            f"Output error: {output_path} already exists. Use --force or choose --output.",
+            file=sys.stderr,
+        )
+        return EXIT_OUTPUT_ERROR
+
     print(f"Loading data from {input_path}...")
     try:
         if input_path.suffix.lower() == ".xlsx":
