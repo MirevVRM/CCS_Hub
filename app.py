@@ -42,6 +42,11 @@ st.set_page_config(page_title="CCS Hub Optimization", layout="wide")
 # Helper Functions
 # ==============================================================================
 
+# Streamlit shows floats with 2 decimals by default, so 0.925 appeared as
+# 0.93 while the model used 0.925. Six significant digits show inputs as
+# entered (0.925, 16.8, 1e-09); the widget value itself is never rounded.
+FLOAT_INPUT_FORMAT = "%.6g"
+
 DEFAULT_SYSTEM_PARAMETERS = {
     "planning_horizon_y": 25,
     "start_year": 2025,
@@ -205,7 +210,9 @@ with st.sidebar:
         if st.button("Load Uploaded File"):
             try:
                 import dataclasses
-                if uploaded_file.name.endswith('.json'):
+                # The uploader accepts any letter case (Scenario.XLSX).
+                file_extension = uploaded_file.name.lower().rsplit(".", 1)[-1]
+                if file_extension == "json":
                     plants, sys_params = parse_scenario_json_bytes(uploaded_file.getvalue())
                     new_system = dataclasses.asdict(sys_params)
                     new_plants = plants_to_input_dataframe(plants)
@@ -213,7 +220,7 @@ with st.sidebar:
                     st.session_state.plants_df = new_plants
                     st.success(f"Loaded JSON: {uploaded_file.name}")
                     st.session_state.run_results = None
-                elif uploaded_file.name.endswith('.xlsx'):
+                elif file_extension == "xlsx":
                     plants, sys_params = load_scenario_from_excel(uploaded_file)
                     new_system = dataclasses.asdict(sys_params)
                     new_plants = plants_to_input_dataframe(plants)
@@ -221,12 +228,14 @@ with st.sidebar:
                     st.session_state.plants_df = new_plants
                     st.success(f"Loaded Excel: {uploaded_file.name}")
                     st.session_state.run_results = None
-                elif uploaded_file.name.endswith('.csv'):
+                elif file_extension == "csv":
                     plants = load_plants_from_csv(uploaded_file)
                     new_plants = plants_to_input_dataframe(plants)
                     st.session_state.plants_df = new_plants
                     st.success(f"Loaded CSV Plants: {uploaded_file.name}. System parameters remain unchanged.")
                     st.session_state.run_results = None
+                else:
+                    raise ValueError("supported formats are .json, .xlsx and .csv")
                 st.session_state.results_stale = False
                 st.session_state.state_validation_error = None
             except Exception as e:
@@ -283,6 +292,7 @@ with tab_sys:
             
         st.session_state.sys_params["capture_efficiency"] = st.number_input(
             "Capture Efficiency [η] (fraction, 0–1)",
+            format=FLOAT_INPUT_FORMAT,
             min_value=MIN_MODEL_VALUE,
             max_value=1.0,
             step=0.05,
@@ -293,6 +303,7 @@ with tab_sys:
     with col2:
         st.session_state.sys_params["annual_hub_capacity_mtpy"] = st.number_input(
             "Annual Hub Capacity (Mt/y) [A]",
+            format=FLOAT_INPUT_FORMAT,
             min_value=MIN_MODEL_VALUE,
             max_value=MAX_ANNUAL_CAPACITY_MTPY,
             step=1.0,
@@ -302,6 +313,7 @@ with tab_sys:
             
         st.session_state.sys_params["cumulative_storage_capacity_mt"] = st.number_input(
             "Cumulative Storage Capacity (Mt) [G]",
+            format=FLOAT_INPUT_FORMAT,
             min_value=MIN_MODEL_VALUE,
             max_value=MAX_STORAGE_CAPACITY_MT,
             step=10.0,
@@ -430,7 +442,7 @@ with tab_opt:
                 else:
                     st.warning(
                         "A feasible solution is shown, but full lexicographic "
-                        "optimality was not proven before the solver stopped."
+                        "optimality was not proven."
                     )
                 outcome_message = outcome.diagnostics.get("message")
                 plant_res, yearly_res, summary = generate_results(
@@ -470,9 +482,12 @@ with tab_opt:
         smry = res["summary"]
 
         if smry.optimization_status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL.value:
+            # The reason differs: time budget, a CBC error or a numerical
+            # failure. Show the solver workflow's own explanation.
+            reason = smry.optimization_message or "No further details were reported."
             st.warning(
                 "Displayed results are feasible, but full lexicographic "
-                "optimality was not proven."
+                f"optimality was not proven. Reason: {reason}"
             )
         
         # Top Metrics

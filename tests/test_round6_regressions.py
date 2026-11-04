@@ -246,5 +246,35 @@ class MinorInputOutputTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["out.json"])
 
 
+class StreamlitReasonDisplayTests(unittest.TestCase):
+    def test_not_proven_result_shows_the_actual_reason(self):
+        from streamlit.testing.v1 import AppTest
+
+        fake = _InfeasibleAfter(lambda problem, call: problem.name.startswith("Min_Cost"))
+        with patch("optimizer._solve", side_effect=fake), redirect_stdout(io.StringIO()):
+            app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60).run()
+            app.session_state["sys_params"] = {
+                "planning_horizon_y": 5,
+                "start_year": 2025,
+                "annual_hub_capacity_mtpy": 10.0,
+                "cumulative_storage_capacity_mt": 100.0,
+                "minimum_connection_time_y": 1,
+                "capture_efficiency": 0.925,
+            }
+            app.session_state["plants_df"] = pd.DataFrame(
+                [{"id": 1, "name": "A", "co2_flow_mtpy": 1.0,
+                  "capture_cost_euro_per_t": 10.0, "remaining_life_y": 5}]
+            )
+            app = app.run()
+            button = next(b for b in app.button if b.label == "🚀 Run Lexicographic Optimization")
+            app = button.click().run(timeout=60)
+
+        self.assertFalse(app.exception)
+        warnings = " ".join(warning.value for warning in app.warning)
+        self.assertIn("Reason: CBC reported 'infeasible' in Stage 2", warnings)
+        efficiency = next(n for n in app.number_input if n.label.startswith("Capture Efficiency"))
+        self.assertEqual(efficiency.value, 0.925)
+
+
 if __name__ == "__main__":
     unittest.main()
