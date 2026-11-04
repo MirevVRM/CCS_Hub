@@ -250,7 +250,7 @@ def generate_explanations(plants: List[Plant],
                     "with the selected connections held fixed every one of them would exceed a "
                     f"limit: {describe_blocks(blocks)}. Captured CO2 is maximized first and "
                     "cost only decides between equal-capture schedules, so the plant did not "
-                    "fit into the selected maximum-capture combination."
+                    "fit into the returned combination of connections."
                 )
             else:
                 exp.reason_type = "inferred"
