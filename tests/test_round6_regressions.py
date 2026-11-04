@@ -313,5 +313,52 @@ class PresolveOrderTests(unittest.TestCase):
             )
 
 
+class BestVerifiedFallbackTests(unittest.TestCase):
+    """A time-limited CBC incumbent must not replace a better verified schedule."""
+
+    @staticmethod
+    def _model():
+        # Only one plant fits per year; both capture 5 Mt, A costs 5x more.
+        return prepare_model_data(
+            [_plant(1, "A", 1.0, 50.0, 5), _plant(2, "B", 1.0, 10.0, 5)],
+            SystemParameters(5, 2025, 1.0, 100.0, 1, 1.0),
+        )
+
+    def test_unproven_stage2_incumbent_does_not_beat_cheaper_stage1_schedule(self):
+        model = self._model()
+        real_solve = optimizer._solve
+
+        def expensive_incumbent(problem, time_limit_seconds):
+            if not problem.name.startswith("Min_Cost"):
+                return real_solve(problem, time_limit_seconds)
+            for variable in problem.variables():
+                variable.varValue = 1.0 if variable.name == "start_stage2_(1,_1)" else 0.0
+            problem.status = pulp.LpStatusOptimal
+            problem.sol_status = pulp.LpSolutionIntegerFeasible
+            return pulp.LpStatusOptimal, None
+
+        with patch("optimizer._solve", side_effect=expensive_incumbent), redirect_stdout(io.StringIO()):
+            outcome = solve_optimization(model)
+        self.assertEqual(outcome.status, OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL)
+        self.assertEqual(
+            {key for key, value in outcome.solution.items() if value > 0.5},
+            {(2, 1)},
+        )
+        self.assertEqual(outcome.diagnostics["final_cost_euro"], 50_000_000.0)
+
+    def test_stage2_cost_verification_failure_keeps_a_verified_schedule(self):
+        model = self._model()
+        original = optimizer._evaluate_integer_cost
+        with (
+            patch("optimizer._evaluate_integer_cost", side_effect=lambda co, sol: original(co, sol) + 1),
+            redirect_stdout(io.StringIO()),
+        ):
+            outcome = solve_optimization(model)
+        self.assertEqual(outcome.status, OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL)
+        self.assertIsNotNone(outcome.solution)
+        self.assertIn("failed exact post-solve verification", outcome.diagnostics["message"])
+        self.assertEqual(outcome.diagnostics["final_capture_mt"], 5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

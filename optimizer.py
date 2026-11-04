@@ -1357,6 +1357,32 @@ def solve_optimization(
             diagnostics=combined,
         )
 
+    def best_verified(
+        candidates: Iterable[Optional[Dict[Tuple[int, int], float]]],
+        *,
+        minimum_capture: Optional[Decimal] = None,
+    ) -> Optional[Dict[Tuple[int, int], float]]:
+        """Best physically verified schedule: maximum capture, then minimum cost.
+
+        A time-limited CBC incumbent is not necessarily better than a schedule
+        verified earlier in the workflow, so every fallback compares them.
+        """
+
+        best = None
+        best_key = None
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            if _solution_invariant_error(model_data, candidate) is not None:
+                continue
+            capture = _evaluate_capture_decimal(model_data, candidate)
+            if minimum_capture is not None and capture < minimum_capture:
+                continue
+            key = (capture, -_evaluate_solution_decimal(model_data, candidate))
+            if best_key is None or key > best_key:
+                best, best_key = candidate, key
+        return best
+
     def stage2_failure_fallback(
         solution: Dict[Tuple[int, int], float],
         termination: SolverTermination,
@@ -1485,12 +1511,12 @@ def solve_optimization(
         incumbent = None
         diagnostics = _termination_diagnostics(termination1, 1)
         if termination1.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
-            incumbent = _extract_solution(model_data, decisions1)
-            invariant_error = _solution_invariant_error(model_data, incumbent)
-            if invariant_error is not None:
+            cbc_incumbent = _extract_solution(model_data, decisions1)
+            incumbent = best_verified([cbc_incumbent, stage1_partial_solution])
+            if incumbent is None:
                 diagnostics["message"] = (
                     "Stage 1 incumbent failed feasibility verification: "
-                    f"{invariant_error}"
+                    f"{_solution_invariant_error(model_data, cbc_incumbent)}"
                 )
                 return finish(
                     OptimizationStatus.NO_SOLUTION,
@@ -1676,21 +1702,19 @@ def solve_optimization(
             diagnostics["stage1_optimum_mt"] = stage1_optimum
             diagnostics["cost_conditioning"] = "coarse_upper_bound"
             if coarse_termination.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
-                candidate = _extract_solution(model_data, coarse_decisions)
-                candidate_capture, candidate_cost = _evaluate_solution(model_data, candidate)
-                if (
-                    _capture_target_is_preserved(
-                        model_data,
-                        candidate,
-                        stage1_optimum_decimal,
-                    )
-                    and _solution_invariant_error(model_data, candidate) is None
-                ):
+                cbc_candidate = _extract_solution(model_data, coarse_decisions)
+                candidate = best_verified(
+                    [cbc_candidate, stage1_solution],
+                    minimum_capture=stage1_optimum_decimal,
+                )
+                if candidate is not None:
+                    candidate_capture, candidate_cost = _evaluate_solution(model_data, candidate)
                     diagnostics.update(
                         {
                             "message": (
-                                "Stage 2 conditioning pass returned a feasible incumbent; "
-                                "minimum cost was not proven."
+                                "Stage 2 conditioning pass stopped on an unproven "
+                                "incumbent; the cheapest verified maximum-capture "
+                                "schedule is returned, but minimum cost was not proven."
                             ),
                             "final_capture_mt": candidate_capture,
                             "final_cost_euro": candidate_cost,
@@ -1719,17 +1743,27 @@ def solve_optimization(
             )
             or _solution_invariant_error(model_data, coarse_solution) is not None
         ):
-            return finish(
-                OptimizationStatus.NUMERICAL_ERROR,
+            return deadline_fallback(
+                stage1_solution,
+                stage=2,
+                message=(
+                    "Stage 2 conditioning solution failed exact verification; the "
+                    "proven Stage 1 schedule is returned, but minimum cost was not "
+                    "proven."
+                ),
                 diagnostics={
-                    "stage": 2,
-                    "message": "Stage 2 conditioning solution failed feasibility verification.",
+                    "stage1_optimum_mt": stage1_optimum,
+                    "cost_conditioning": "coarse_upper_bound",
                 },
             )
         stage2_fallback_solution = coarse_solution
         if deadline_reached():
             return deadline_fallback(
-                coarse_solution,
+                best_verified(
+                    [coarse_solution, stage1_solution],
+                    minimum_capture=stage1_optimum_decimal,
+                )
+                or coarse_solution,
                 stage=2,
                 message=(
                     "Overall solver time budget was exhausted after the Stage 2 "
@@ -1839,21 +1873,22 @@ def solve_optimization(
         diagnostics["stage1_optimum_mt"] = stage1_optimum
         diagnostics["cost_conditioning"] = cost_conditioning
         if termination2.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL:
-            candidate = _extract_solution(model_data, decisions2)
-            candidate_capture, candidate_cost = _evaluate_solution(model_data, candidate)
-            if (
-                _capture_target_is_preserved(
-                    model_data,
-                    candidate,
-                    stage1_optimum_decimal,
-                )
-                and _solution_invariant_error(model_data, candidate) is None
-            ):
+            candidate = best_verified(
+                [
+                    _extract_solution(model_data, decisions2),
+                    stage2_fallback_solution,
+                    stage1_solution,
+                ],
+                minimum_capture=stage1_optimum_decimal,
+            )
+            if candidate is not None:
+                candidate_capture, candidate_cost = _evaluate_solution(model_data, candidate)
                 diagnostics.update(
                     {
                         "message": (
-                            "Stage 2 returned a feasible incumbent; minimum cost "
-                            "was not proven."
+                            "Stage 2 stopped on an unproven incumbent; the cheapest "
+                            "verified maximum-capture schedule is returned, but "
+                            "minimum cost was not proven."
                         ),
                         "final_capture_mt": candidate_capture,
                         "final_cost_euro": candidate_cost,
@@ -1865,7 +1900,11 @@ def solve_optimization(
                     diagnostics=diagnostics,
                 )
         return stage2_failure_fallback(
-            stage2_fallback_solution,
+            best_verified(
+                [stage2_fallback_solution, stage1_solution],
+                minimum_capture=stage1_optimum_decimal,
+            )
+            or stage1_solution,
             termination2,
             pass_name="Stage 2",
             fallback_name="the best previously verified maximum-capture schedule",
@@ -1882,11 +1921,22 @@ def solve_optimization(
     else:
         solver_integer_cost = int(round(float(pulp.value(cost2))))
     if solver_integer_cost != stage2_integer_cost:
-        return finish(
-            OptimizationStatus.NUMERICAL_ERROR,
+        # The schedule itself may still be valid; only the cost proof failed.
+        return deadline_fallback(
+            best_verified(
+                [stage2_solution, stage2_fallback_solution, stage1_solution],
+                minimum_capture=stage1_optimum_decimal,
+            )
+            or stage1_solution,
+            stage=2,
+            message=(
+                "Stage 2 integer objective failed exact post-solve verification; "
+                "the cheapest verified maximum-capture schedule is returned, but "
+                "minimum cost was not proven."
+            ),
             diagnostics={
-                "stage": 2,
-                "message": "Stage 2 integer objective failed exact post-solve verification.",
+                "stage1_optimum_mt": stage1_optimum,
+                "cost_conditioning": cost_conditioning,
                 "solver_integer_cost": solver_integer_cost,
                 "recomputed_integer_cost": stage2_integer_cost,
             },
@@ -1902,13 +1952,21 @@ def solve_optimization(
             f"(shortfall {stage2_capture_shortfall} Mt)"
         )
         log(message)
-        return finish(
-            OptimizationStatus.NUMERICAL_ERROR,
+        return deadline_fallback(
+            best_verified(
+                [stage2_fallback_solution, stage1_solution],
+                minimum_capture=stage1_optimum_decimal,
+            )
+            or stage1_solution,
+            stage=2,
+            message=(
+                f"{message}. The cheapest verified maximum-capture schedule is "
+                "returned, but minimum cost was not proven."
+            ),
             diagnostics={
-                "stage": 2,
-                "message": message,
                 "stage1_optimum_mt": stage1_optimum,
                 "stage2_capture_mt": stage2_capture,
+                "cost_conditioning": cost_conditioning,
             },
         )
     if deadline_reached():
