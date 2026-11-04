@@ -133,8 +133,9 @@ The central part of the application is divided into five main tabs.
 
 ### Tab 5: 💡 Decision Explanations
 **What you do here:** Read detailed explanations of why the optimization model made a specific decision for each individual plant.
-- 🟢 **Selected**: The plant is selected for a CO₂ capture retrofit. Its start year is indicated, along with an analysis of whether it could have started earlier.
-- 🔴 **Not Selected**: The plant was discarded. Typically, this means that more optimal competitors (e.g., with lower capture costs) have taken up the available capacity.
+- 🟢 **Selected**: The plant is selected for a CO₂ capture retrofit. Its start year is indicated, along with an exact check of every earlier start year: with the other connections held fixed, would it exceed the annual hub capacity or the remaining cumulative storage?
+- 🔴 **Not Selected**: The plant was not included. Each of its feasible start years is checked against the returned schedule, and the explanation names the limit (annual hub capacity or cumulative storage) that every option would exceed. Captured CO₂ is maximized first; capture cost only decides between schedules with equal capture.
+- The **reason type** is `exact_in_current_schedule` when every alternative is blocked by a named limit, and `inferred` when an alternative would still fit (this can only happen when the result is marked as not proven optimal).
 - ⚪ **Filtered Out Early**: The plant did not even reach the mathematical calculation stage, as its characteristics (e.g., a remaining lifetime that is too short to meet the minimum connection duration) violate the strict system constraints from Tab 1.
 
 ---
