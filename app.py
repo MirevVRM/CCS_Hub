@@ -5,7 +5,7 @@ import colorsys
 from dataclasses import asdict
 
 import altair as alt
-from chart_export import chart_to_svg
+from chart_export import PNG_EXPORT_DPI, chart_to_png, chart_to_svg
 
 # Import existing models and optimization logic
 from data_io import (
@@ -97,29 +97,56 @@ def round_numeric_for_display(dataframe: pd.DataFrame, decimals: int = 6) -> pd.
     display[float_columns] = display[float_columns].round(decimals)
     return display
 
+# Export charts: the default sans-serif has no "₂", so titles such as
+# "Total Captured CO₂ Share" fell back to another, non-bold typeface. Segoe UI
+# (Windows) and DejaVu Sans (Linux) cover Latin, Cyrillic and subscripts.
+EXPORT_CHART_FONT = "Segoe UI, DejaVu Sans, sans-serif"
+
+
+def ui_text_color() -> str:
+    """Explicit chart text color for the active Streamlit theme.
+
+    ``currentColor`` is not resolved by the canvas renderer used for the
+    chart menu's PNG/SVG export, so labels became black on the dark theme.
+    """
+    try:
+        is_dark = st.context.theme.type == "dark"
+    except Exception:
+        is_dark = False
+    return "#FAFAFA" if is_dark else "#31333F"
+
+
 def apply_universal_chart_formatting(chart: alt.Chart, force_black: bool = False) -> alt.Chart:
     """
     Applies unified configuration to Altair charts to prevent text truncation, 
     improve readability across normal and Fullscreen modes, and maintain UI stability.
     """
-    text_c = '#000000' if force_black else 'currentColor'
+    text_c = '#000000' if force_black else ui_text_color()
     label_fs = 14 if force_black else 13
     title_fs = 16 if force_black else 15
     title_main_fs = 18 if force_black else 16
+    if force_black:
+        # configure() replaces the config object, so it must come first.
+        chart = chart.configure(font=EXPORT_CHART_FONT)
     
+    # Exports keep full plant names. In the app a long name in a narrow
+    # column squeezed the plot and was clipped at the left edge, so labels
+    # are capped (with an ellipsis; tooltips show the full name).
+    label_limit = 1000 if force_black else 220
+
     return chart.configure_axis(
-        labelLimit=1000,   # Prevent Y/X axis long names from truncating (1000px limit)
+        labelLimit=label_limit,
         labelOverlap=True if force_black else False, # Allow Altair to hide overlapping labels in export
         labelFontSize=label_fs,
         titleFontSize=title_fs,
         labelPadding=5,
         titlePadding=10,
-        labelColor=text_c, # Inherit Streamlit DOM text color or force black for SVG export
+        labelColor=text_c, # Theme text color in the UI, black for exports
         titleColor=text_c,
         tickColor=text_c,
         domainColor=text_c
     ).configure_legend(
-        labelLimit=1000,
+        labelLimit=1000 if force_black else 260,
         labelFontSize=label_fs,
         titleFontSize=title_fs,
         symbolSize=150 if not force_black else 200,
@@ -130,18 +157,40 @@ def apply_universal_chart_formatting(chart: alt.Chart, force_black: bool = False
         fontWeight='bold',
         anchor='start',
         offset=15,
-        color=text_c       # Inherit Streamlit DOM text color or force black for SVG export
+        color=text_c       # Theme text color in the UI, black for exports
     ).configure_view(
         strokeOpacity=0    # Clean up default border
     )
 
+@st.cache_data(show_spinner=False, max_entries=64)
+def _chart_export_files(spec_json: str, _chart: alt.Chart) -> tuple[str, bytes]:
+    """Render SVG and 300 dpi PNG once per chart spec (reruns reuse them)."""
+    del spec_json  # cache key only
+    return chart_to_svg(_chart), chart_to_png(_chart)
+
+
 def render_download_button(chart_export: alt.Chart, filename: str, key: str):
-    """Generates an SVG on the server and provides a download button."""
+    """Render the export chart on the server and offer SVG and 300 dpi PNG downloads."""
     try:
-        svg_data = chart_to_svg(chart_export)
-        st.download_button("📥 Download SVG for Word", data=svg_data, file_name=filename, mime="image/svg+xml", key=key)
+        svg_data, png_data = _chart_export_files(chart_export.to_json(), chart_export)
     except Exception as e:
-        st.error(f"SVG export failed. Please ensure `vl-convert-python` is installed. Error: {e}")
+        st.error(f"Chart export failed. Please ensure `vl-convert-python` is installed. Error: {e}")
+        return
+    stem = filename.rsplit(".", 1)[0]
+    st.download_button(
+        "📥 Download SVG for Word",
+        data=svg_data,
+        file_name=f"{stem}.svg",
+        mime="image/svg+xml",
+        key=key,
+    )
+    st.download_button(
+        f"🖼️ Download PNG ({PNG_EXPORT_DPI} dpi)",
+        data=png_data,
+        file_name=f"{stem}.png",
+        mime="image/png",
+        key=f"{key}_png",
+    )
 
 # ==============================================================================
 # State Initialization
@@ -568,7 +617,7 @@ with tab_opt:
 
             export_h = min(1200, max(300, len(selected_p_df)*42))
             ui_h = min(800, max(200, len(selected_p_df)*32))
-            chart_co2_ui = apply_universal_chart_formatting((get_bar_co2(True) + get_text_co2('currentColor', True)).properties(title="Total Captured CO₂ Share", height=ui_h).add_params(hover))
+            chart_co2_ui = apply_universal_chart_formatting((get_bar_co2(True) + get_text_co2(ui_text_color(), True)).properties(title="Total Captured CO₂ Share", height=ui_h).add_params(hover))
             chart_co2_export = apply_universal_chart_formatting((get_bar_co2(False) + get_text_co2('#000000', False)).properties(
                 title="Total Captured CO₂ Share", width=700, height=export_h
             ), force_black=True)
@@ -606,7 +655,7 @@ with tab_opt:
                     text='cost_label:N', opacity=op
                 )
 
-            chart_cost_ui = apply_universal_chart_formatting((get_bar_cost(True) + get_text_cost('currentColor', True)).properties(title="Total Capture Cost Share", height=ui_h).add_params(hover))
+            chart_cost_ui = apply_universal_chart_formatting((get_bar_cost(True) + get_text_cost(ui_text_color(), True)).properties(title="Total Capture Cost Share", height=ui_h).add_params(hover))
             chart_cost_export = apply_universal_chart_formatting((get_bar_cost(False) + get_text_cost('#000000', False)).properties(
                 title="Total Capture Cost Share", width=700, height=export_h
             ), force_black=True)
@@ -805,7 +854,7 @@ with tab_analytics:
                     align='right', baseline='bottom', dy=-15, dx=0, fontWeight='bold', size=14, color=color_hex
                 ).encode(x=alt.X('calendar_year:O'), y=alt.Y('cumulative_storage_used_mt:Q'), text='text:N')
             
-            chart_area_ui = apply_universal_chart_formatting((area_chart_ui + selectors + storage_rule + limit_text + rules + points + get_used_text('currentColor')).properties(title="Cumulative Storage Used vs. Capacity"))
+            chart_area_ui = apply_universal_chart_formatting((area_chart_ui + selectors + storage_rule + limit_text + rules + points + get_used_text(ui_text_color())).properties(title="Cumulative Storage Used vs. Capacity"))
             chart_area_export = apply_universal_chart_formatting((area_chart_export + storage_rule + limit_text + get_used_text('#000000')).properties(
                 title="Cumulative Storage Used vs. Capacity", width=900, height=450
             ), force_black=True)

@@ -388,5 +388,32 @@ class EnumerationAndCliTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "keep")
 
 
+class ChartPngExportTests(unittest.TestCase):
+    def test_png_is_300_dpi_with_the_svg_physical_size(self):
+        import re
+        import struct
+
+        import altair as alt
+
+        from chart_export import chart_to_png, chart_to_svg, png_dpi
+
+        chart = (
+            alt.Chart(pd.DataFrame({"plant": ["[1] Павлодарская ТЭЦ-1", "[2] KSP Steel"], "v": [99.9, 2.3]}))
+            .mark_bar()
+            .encode(x=alt.X("v:Q", title="Captured CO₂ (Mt)"), y=alt.Y("plant:N", title=None))
+            .properties(title="Total Captured CO₂ Share", width=700, height=200)
+        )
+        png = chart_to_png(chart)
+        self.assertEqual(png[:4], bytes([0x89, 0x50, 0x4E, 0x47]))
+        self.assertEqual(png_dpi(png), 300)
+        width_px, height_px = struct.unpack(">II", png[16:24])
+        svg_width, svg_height = map(
+            int, re.search(r'width="(\d+)" height="(\d+)"', chart_to_svg(chart)).groups()
+        )
+        # Same physical size as the SVG placed at 96 px/inch (within 1 px rounding).
+        self.assertAlmostEqual(width_px / 300, svg_width / 96, delta=2 / 300)
+        self.assertAlmostEqual(height_px / 300, svg_height / 96, delta=2 / 300)
+
+
 if __name__ == "__main__":
     unittest.main()
