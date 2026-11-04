@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import io
+import json
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 import pulp
 
 import optimizer
 from analytics import build_result_analytics
+from data_io import _write_json_atomic, load_scenario_from_excel
+from validation import SYSTEM_PARAMETER_FIELDS, validate_input_data
 from models import Plant, SystemParameters
 from optimizer import (
     OptimizationStatus,
@@ -198,6 +204,46 @@ class DecisionExplanationTests(unittest.TestCase):
         self.assertEqual(explanation.status, "Not Selected")
         self.assertEqual(explanation.reason_type, "inferred")
         self.assertIn("could still be added", explanation.explanation_text)
+
+
+class MinorInputOutputTests(unittest.TestCase):
+    def test_stale_derived_max_co2_on_in_memory_plant_is_recomputed(self):
+        plant = Plant(1, "A", 2.0, 10.0, 5, 0.0)
+        validate_input_data([plant], None)
+        self.assertEqual(plant.max_co2_mt, 10.0)
+
+    def test_excel_numeric_plant_name_is_read_as_text(self):
+        workbook = io.BytesIO()
+        with pd.ExcelWriter(workbook, engine="xlsxwriter") as writer:
+            pd.DataFrame(
+                {
+                    "Parameter": list(SYSTEM_PARAMETER_FIELDS),
+                    "Value": [5, 2025, 10.0, 100.0, 1, 0.9],
+                }
+            ).to_excel(writer, sheet_name="SystemParameters", index=False)
+            pd.DataFrame(
+                {
+                    "id": [1],
+                    "name": [2024],
+                    "co2_flow_mtpy": [1.0],
+                    "capture_cost_euro_per_t": [10.0],
+                    "remaining_life_y": [5],
+                }
+            ).to_excel(writer, sheet_name="Plants", index=False)
+        workbook.seek(0)
+        plants, _ = load_scenario_from_excel(workbook)
+        self.assertEqual(plants[0].name, "2024")
+
+    def test_exclusive_json_write_without_hard_link_support(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "out.json"
+            with patch("data_io.os.link", side_effect=OSError("no hard links")):
+                _write_json_atomic({"a": 1}, target, overwrite=False)
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": 1})
+                with self.assertRaises(FileExistsError):
+                    _write_json_atomic({"a": 2}, target, overwrite=False)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"a": 1})
+            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["out.json"])
 
 
 if __name__ == "__main__":

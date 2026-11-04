@@ -253,7 +253,10 @@ def validate_input_data(plants: list[Plant], system: SystemParameters | None) ->
     for index, plant in enumerate(plants, start=1):
         if not isinstance(plant, Plant):
             raise ValueError(f"plants[{index}] must be a Plant")
-        normalized = parse_plant(vars(plant), f"plants[{index}]")
+        # max_co2_mt is derived (flow x life) and recomputed by parse_plant;
+        # a stale value on an in-memory Plant must not be validated as input.
+        fields = {key: value for key, value in vars(plant).items() if key != "max_co2_mt"}
+        normalized = parse_plant(fields, f"plants[{index}]")
         if normalized.id in seen_ids:
             raise ValueError(f"Duplicate Plant ID found: {normalized.id}. Each plant must have a unique ID.")
         seen_ids.add(normalized.id)

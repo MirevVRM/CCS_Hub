@@ -305,7 +305,9 @@ class SolverStatusRegressionTests(unittest.TestCase):
         def stage3_incumbent(problem, *args):
             nonlocal calls
             calls += 1
-            if calls < 3:
+            # Stage 1 of this one-plant model is proven by exact enumeration
+            # without CBC, so call 1 is Stage 2 and call 2 is Stage 3.
+            if calls < 2:
                 return real_solve(problem, *args)
             for variable in problem.variables():
                 variable.varValue = 0.0

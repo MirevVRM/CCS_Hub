@@ -125,10 +125,32 @@ def _write_json_atomic(
         else:
             # A same-filesystem hard link is an atomic exclusive publish: it
             # fails with FileExistsError instead of racing a prior exists check.
-            os.link(temporary, destination)
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                raise
+            except OSError:
+                # FAT32/exFAT and some network shares have no hard links.
+                # Exclusive create still refuses to replace an existing file.
+                _publish_exclusive_copy(temporary, destination)
             temporary.unlink()
     except Exception:
         temporary.unlink(missing_ok=True)
+        raise
+
+
+def _publish_exclusive_copy(source: Path, destination: Path) -> None:
+    """Create ``destination`` only if absent and copy the finished ``source``."""
+    payload = source.read_bytes()
+    try:
+        with open(destination, "xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        raise
+    except Exception:
+        destination.unlink(missing_ok=True)
         raise
 
 
@@ -216,13 +238,15 @@ def load_scenario_from_excel(file_stream) -> Tuple[List[Plant], SystemParameters
         }
         system_parameters = parse_system_parameters(sys_dict, "SystemParameters")
     except Exception as e:
-        raise ValueError(f"Error parsing SystemParameters sheet: {e}")
+        raise ValueError(f"Error parsing SystemParameters sheet: {e}") from e
 
     try:
-        plants_df = pd.read_excel(workbook, sheet_name="Plants")
+        # Read names as text like the CSV path, so a numeric name such as
+        # 2024 is not rejected as "must be a string".
+        plants_df = pd.read_excel(workbook, sheet_name="Plants", dtype={"name": str})
         plants = parse_plants(plants_df.to_dict(orient="records"), "Plants rows")
     except Exception as e:
-        raise ValueError(f"Error parsing Plants sheet: {e}")
+        raise ValueError(f"Error parsing Plants sheet: {e}") from e
 
     validate_input_data(plants, system_parameters)
     return plants, system_parameters
@@ -232,7 +256,7 @@ def load_plants_from_csv(file_stream) -> List[Plant]:
         plants_df = pd.read_csv(file_stream, float_precision="round_trip", dtype={"name": str})
         return parse_plants(plants_df.to_dict(orient="records"), "CSV rows")
     except Exception as e:
-        raise ValueError(f"Error parsing Plants CSV: {e}")
+        raise ValueError(f"Error parsing Plants CSV: {e}") from e
 
 def save_results_to_excel(plant_results, yearly_results, summary, plant_year_df, yearly_expanded_df, explanations, file_stream):
     with pd.ExcelWriter(

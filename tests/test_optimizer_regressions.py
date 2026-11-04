@@ -149,8 +149,12 @@ class OptimizerRegressionTests(unittest.TestCase):
             side_effect=pulp.PulpSolverError("synthetic failure"),
         ):
             outcome = solve_optimization(model)
-        self.assertEqual(outcome.status, OptimizationStatus.SOLVER_ERROR)
+        # Stage 1 is proven by exact enumeration without CBC; the Stage 2
+        # solver error therefore returns that verified schedule, unproven.
+        self.assertEqual(outcome.status, OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL)
+        self.assertEqual(outcome.diagnostics["solver_reported_status"], "solver_error")
         self.assertIn("synthetic failure", outcome.diagnostics["message"])
+        self.assertEqual(outcome.solution, {(1, 1): 1.0})
 
     def test_presolve_reports_storage_reason(self):
         model = prepare_model_data(

@@ -30,11 +30,10 @@ from validation import (
 )
 
 
-# Public inputs and outputs use Mt. A positive power-of-ten objective scale is
-# retained only for the CBC candidate solve that precedes bounded exact integer
-# enumeration. Physical limits and proven capture targets use exact base-1000
-# integer formulations. The legacy constraint scale remains in ModelData for
-# diagnostics/backward compatibility and for the defensive fallback target row.
+# Public inputs and outputs use Mt. Physical limits, the capture objective and
+# proven capture targets use exact base-1000 integer formulations; no scaled
+# float capture objective is solved. The power-of-ten scales below are kept in
+# ModelData only as diagnostics for earlier audit evidence scripts.
 CO2_MILP_MAX_SCALE = 1_000_000.0
 CO2_OBJECTIVE_TARGET_MAX_COEFFICIENT = 2_000_000_000.0
 CO2_CONSTRAINT_TARGET_MAX_ACTIVITY = 10_000_000.0
@@ -150,9 +149,6 @@ class IntegerCostObjective:
     excluded_starts: frozenset[Tuple[int, int]]
     unit_euro: Decimal
     max_possible_value: int
-    max_start_sum: int
-    priority_multiplier: int
-    max_combined_value: int
 
 
 @dataclass(frozen=True)
@@ -160,11 +156,6 @@ class IntegerCaptureObjective:
     weights: Dict[Tuple[int, int], int]
     unit_mt: Decimal
     max_possible_value: int
-
-
-def _constraint_tolerance(scale_mt: float) -> float:
-    del scale_mt
-    return CO2_CONSTRAINT_ABS_TOLERANCE_MT
 
 
 def _co2_power_of_ten_scale(maximum_mt: float, target: float) -> float:
@@ -352,22 +343,6 @@ def _decision_variables(model_data: ModelData, suffix: str):
     )
 
 
-def _captured_expression(
-    model_data: ModelData,
-    decisions,
-    *,
-    scale: float | None = None,
-):
-    if scale is None:
-        scale = model_data.co2_objective_scale
-    return pulp.lpSum(
-        decisions[key]
-        * model_data.captured_co2_if_started_mt[key]
-        * scale
-        for key in model_data.allowed_starts
-    )
-
-
 def _build_integer_capture_objective(
     model_data: ModelData,
 ) -> IntegerCaptureObjective:
@@ -406,6 +381,7 @@ def _build_integer_capture_objective(
 def _capture_requires_digitwise_formulation(
     capture_objective: IntegerCaptureObjective,
 ) -> bool:
+    """Always True; kept only for audit_evidence/ccs_comb_004 scripts."""
     del capture_objective
     return True
 
@@ -683,30 +659,12 @@ def _add_exact_decimal_upper_bound(
 
 def _add_exact_capture_target(
     problem: pulp.LpProblem,
-    model_data: ModelData,
     capture_objective: IntegerCaptureObjective,
     decisions,
     target_integer: int,
-    target_decimal: Decimal,
     suffix: str,
-    *,
-    digitwise: bool,
 ) -> None:
-    if not digitwise:
-        target_scaled = float(
-            target_decimal * Decimal(str(model_data.co2_constraint_scale))
-        )
-        problem += (
-            _captured_expression(
-                model_data,
-                decisions,
-                scale=model_data.co2_constraint_scale,
-            )
-            >= target_scaled,
-            "Stage1CapturedTarget",
-        )
-        return
-
+    """Fix every base-1000 digit of selected capture to the Stage 1 optimum."""
     digits = _add_capture_digit_constraints(
         problem,
         capture_objective,
@@ -782,21 +740,12 @@ def _build_integer_cost_objective(
     common_divisor = reduce(math.gcd, integer_costs.values())
     weights = {key: value // common_divisor for key, value in integer_costs.items()}
     max_by_plant: Dict[int, int] = {}
-    max_start_by_plant: Dict[int, int] = {}
     for (plant_id, _), weight in weights.items():
         max_by_plant[plant_id] = max(max_by_plant.get(plant_id, 0), weight)
-    for plant_id, year_index in weights:
-        max_start_by_plant[plant_id] = max(
-            max_start_by_plant.get(plant_id, 0),
-            year_index,
-        )
     max_possible_value = sum(max_by_plant.values())
-    max_start_sum = sum(max_start_by_plant.values())
-    priority_multiplier = max_start_sum + 1
-    max_combined_value = (
-        max_possible_value * priority_multiplier + max_start_sum
-    )
-    if max_combined_value > MAX_EXACT_COST_INTEGER and not allow_wide:
+    # The width check belongs to the cost objective alone; the former
+    # combined cost/start-year objective (and its multiplier) no longer exists.
+    if max_possible_value > MAX_EXACT_COST_INTEGER and not allow_wide:
         return None
 
     return IntegerCostObjective(
@@ -804,9 +753,6 @@ def _build_integer_cost_objective(
         excluded_starts=frozenset(set(model_data.allowed_starts) - set(eligible)),
         unit_euro=Decimal(f"{common_divisor}e{common_exponent}"),
         max_possible_value=max_possible_value,
-        max_start_sum=max_start_sum,
-        priority_multiplier=priority_multiplier,
-        max_combined_value=max_combined_value,
     )
 
 
@@ -1444,6 +1390,8 @@ def solve_optimization(
                 f"although {fallback_name} satisfies that model; it is returned, "
                 "but minimum cost was not proven."
             )
+        if termination.error:
+            message += f" Solver message: {termination.error}"
         return deadline_fallback(
             solution,
             stage=2,
@@ -1469,10 +1417,43 @@ def solve_optimization(
         exact_stage1_choice_count <= MAX_EXACT_STAGE1_ENUMERATION_CHOICES
     )
     capture_digitwise = not capture_enumerated
-    stage1 = pulp.LpProblem("Max_Captured_CO2_Exact_Integer", pulp.LpMaximize)
-    decisions1 = _decision_variables(model_data, "stage1")
+    log(f"Solving Stage 1 with {len(model_data.allowed_starts)} possible start decisions...")
+    enumerated_stage1_solution = None
+    stage1_partial_solution = None
     capture_digits1: List[pulp.LpVariable] = []
-    if capture_digitwise:
+    decisions1 = None
+    termination1 = None
+    if capture_enumerated:
+        # Small schedule spaces are proven directly; a preceding CBC
+        # candidate solve only consumed budget and, when it timed out,
+        # prevented the exact enumeration from running at all.
+        enumerated_stage1_solution, enumeration_completed = _enumerate_exact_stage1(
+            model_data,
+            workflow_deadline,
+        )
+        if enumeration_completed:
+            log(
+                "Stage 1 optimum proven by exact integer enumeration of "
+                f"{exact_stage1_choice_count} schedules."
+            )
+        else:
+            deadline_exhausted = True
+            return deadline_fallback(
+                enumerated_stage1_solution,
+                stage=1,
+                message=(
+                    "Overall solver time budget was exhausted before exact "
+                    "Stage 1 enumeration completed; a verified feasible "
+                    "incumbent is returned, but maximum capture was not proven."
+                ),
+                diagnostics={
+                    "capture_conditioning": "exact_decimal_enumeration",
+                    "capture_enumeration_choices": exact_stage1_choice_count,
+                },
+            )
+    else:
+        stage1 = pulp.LpProblem("Max_Captured_CO2_Exact_Integer", pulp.LpMaximize)
+        decisions1 = _decision_variables(model_data, "stage1")
         capture_digits1 = _add_capture_digit_constraints(
             stage1,
             capture_objective,
@@ -1480,13 +1461,7 @@ def solve_optimization(
             "stage1",
         )
         stage1 += 0
-    else:
-        stage1 += _captured_expression(model_data, decisions1)
-    _add_core_constraints(stage1, model_data, decisions1)
-    log(f"Solving Stage 1 with {len(model_data.allowed_starts)} possible start decisions...")
-    stage1_partial_solution = None
-    if capture_digitwise:
-        termination1 = None
+        _add_core_constraints(stage1, model_data, decisions1)
         for digit_index in range(len(capture_digits1) - 1, -1, -1):
             stage1.setObjective(capture_digits1[digit_index])
             status_code, error = run_solver(stage1, decisions1)
@@ -1502,126 +1477,11 @@ def solve_optimization(
                 f"ExactCaptureOptimumDigit_{digit_index}",
             )
         assert termination1 is not None
-    else:
-        status_code, error = run_solver(stage1, decisions1)
-        termination1 = interpret_solver_termination(stage1, status_code, error)
-    log(
-        "Stage 1 solver status: "
-        f"{termination1.status.value} "
-        f"(PuLP={termination1.pulp_status}, solution={termination1.pulp_solution_status})"
-    )
-    enumerated_stage1_solution = None
-    if (
-        capture_enumerated
-        and termination1.status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL
-    ):
-        incumbent = _extract_solution(model_data, decisions1)
-        invariant_error = _solution_invariant_error(model_data, incumbent)
-        if invariant_error is not None:
-            return finish(
-                OptimizationStatus.NO_SOLUTION,
-                diagnostics={
-                    **_termination_diagnostics(termination1, 1),
-                    "message": (
-                        "Stage 1 incumbent failed feasibility verification: "
-                        f"{invariant_error}"
-                    ),
-                },
-            )
-        incumbent_capture, incumbent_cost = _evaluate_solution(
-            model_data,
-            incumbent,
+        log(
+            "Stage 1 solver status: "
+            f"{termination1.status.value} "
+            f"(PuLP={termination1.pulp_status}, solution={termination1.pulp_solution_status})"
         )
-        return finish(
-            OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL,
-            solution=incumbent,
-            diagnostics={
-                **_termination_diagnostics(termination1, 1),
-                "message": (
-                    "Stage 1 returned a feasible incumbent; maximum capture "
-                    "was not proven."
-                ),
-                "final_capture_mt": incumbent_capture,
-                "final_cost_euro": incumbent_cost,
-                "capture_conditioning": "exact_decimal_enumeration",
-                "capture_enumeration_choices": exact_stage1_choice_count,
-            },
-        )
-    if capture_enumerated and deadline_exhausted:
-        if termination1.status == OptimizationStatus.OPTIMAL:
-            incumbent = _extract_solution(model_data, decisions1)
-            if _solution_invariant_error(model_data, incumbent) is None:
-                return deadline_fallback(
-                    incumbent,
-                    stage=1,
-                    message=(
-                        "Overall solver time budget was exhausted before exact "
-                        "Stage 1 enumeration; the CBC candidate is feasible, "
-                        "but maximum capture was not independently proven."
-                    ),
-                    diagnostics={
-                        "capture_conditioning": "exact_decimal_enumeration",
-                        "capture_enumeration_choices": exact_stage1_choice_count,
-                    },
-                )
-        diagnostics = _termination_diagnostics(termination1, 1)
-        status = termination1.status
-        if status in {OptimizationStatus.INFEASIBLE, OptimizationStatus.UNBOUNDED}:
-            # A time-limited CBC run proves nothing about this always
-            # feasible model; report the timeout instead.
-            status = OptimizationStatus.NO_SOLUTION
-            diagnostics.update(
-                {
-                    "message": (
-                        "Overall solver time budget was exhausted before Stage 1 "
-                        "found a verified incumbent."
-                    ),
-                    "solver_status": status.value,
-                    "solver_reported_status": termination1.status.value,
-                }
-            )
-        return finish(status, diagnostics=diagnostics)
-    if capture_enumerated and termination1.status == OptimizationStatus.SOLVER_ERROR:
-        return finish(
-            termination1.status,
-            diagnostics=_termination_diagnostics(termination1, 1),
-        )
-    if capture_enumerated:
-        enumerated_stage1_solution, enumeration_completed = _enumerate_exact_stage1(
-            model_data,
-            workflow_deadline,
-        )
-        if enumeration_completed:
-            log(
-                "Stage 1 optimum independently proven by exact integer "
-                f"enumeration of {exact_stage1_choice_count} schedules."
-            )
-        else:
-            deadline_exhausted = True
-            candidate = enumerated_stage1_solution
-            if (
-                termination1.status
-                in {
-                    OptimizationStatus.OPTIMAL,
-                    OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL,
-                }
-            ):
-                solver_candidate = _extract_solution(model_data, decisions1)
-                if _solution_invariant_error(model_data, solver_candidate) is None:
-                    candidate = solver_candidate
-            return deadline_fallback(
-                candidate,
-                stage=1,
-                message=(
-                    "Overall solver time budget was exhausted before exact "
-                    "Stage 1 enumeration completed; a verified feasible "
-                    "incumbent is returned, but maximum capture was not proven."
-                ),
-                diagnostics={
-                    "capture_conditioning": "exact_decimal_enumeration",
-                    "capture_enumeration_choices": exact_stage1_choice_count,
-                },
-            )
 
     if not capture_enumerated and termination1.status != OptimizationStatus.OPTIMAL:
         incumbent = None
@@ -1795,13 +1655,10 @@ def solve_optimization(
         _add_core_constraints(coarse_stage2, model_data, coarse_decisions)
         _add_exact_capture_target(
             coarse_stage2,
-            model_data,
             capture_objective,
             coarse_decisions,
             stage1_optimum_integer,
-            stage1_optimum_decimal,
             "stage2_coarse",
-            digitwise=True,
         )
         log("Solving Stage 2 conditioning pass (feasible cost upper bound)...")
         status_code, error = run_solver(
@@ -1941,13 +1798,10 @@ def solve_optimization(
     _add_cost_domain_constraints(stage2, cost_objective, decisions2)
     _add_exact_capture_target(
         stage2,
-        model_data,
         capture_objective,
         decisions2,
         stage1_optimum_integer,
-        stage1_optimum_decimal,
         "stage2",
-        digitwise=True,
     )
     if digitwise_cost:
         log("Solving Stage 2 (exact digitwise integer minimum monetary cost)...")
@@ -2109,13 +1963,10 @@ def solve_optimization(
     _add_cost_domain_constraints(stage3, cost_objective, decisions3)
     _add_exact_capture_target(
         stage3,
-        model_data,
         capture_objective,
         decisions3,
         stage1_optimum_integer,
-        stage1_optimum_decimal,
         "stage3",
-        digitwise=True,
     )
     log("Solving Stage 3 (earlier-start tie-breaker)...")
     status_code, error = run_solver(
@@ -2199,8 +2050,6 @@ def solve_optimization(
             "cost_conditioning": cost_conditioning,
             "cost_integer_unit_euro": float(cost_objective.unit_euro),
             "cost_integer_max_possible": cost_objective.max_possible_value,
-            "cost_integer_priority_multiplier": cost_objective.priority_multiplier,
-            "cost_integer_max_combined": cost_objective.max_combined_value,
             "final_capture_mt": final_capture,
             "final_cost_euro": final_cost,
             "stage3_status": stage3_status,
@@ -2299,14 +2148,14 @@ def generate_results(
         if (
             hub_load > model_data.sys.annual_hub_capacity_mtpy
             and hub_load - model_data.sys.annual_hub_capacity_mtpy
-            <= _constraint_tolerance(model_data.sys.annual_hub_capacity_mtpy)
+            <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
         ):
             hub_load = model_data.sys.annual_hub_capacity_mtpy
         free_capacity = model_data.sys.annual_hub_capacity_mtpy - hub_load
         if (
             free_capacity < 0.0
             and abs(free_capacity)
-            <= _constraint_tolerance(model_data.sys.annual_hub_capacity_mtpy)
+            <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
         ):
             free_capacity = 0.0
         yearly_results.append(
@@ -2323,7 +2172,7 @@ def generate_results(
     if (
         storage_remaining < 0.0
         and abs(storage_remaining)
-        <= _constraint_tolerance(model_data.sys.cumulative_storage_capacity_mt)
+        <= CO2_CONSTRAINT_ABS_TOLERANCE_MT
     ):
         storage_remaining = 0.0
     status_value = (
