@@ -79,7 +79,7 @@ All integer fields must be exact integers. Booleans, numeric strings, missing va
 - JSON: strict RFC-compatible JSON;
 - XLSX: five worksheets (`Summary`, `PlantResults`, `YearlyResults`, `PlantYearContributions`, and `DecisionExplanations`);
 - CSV ZIP: the same five tables;
-- SVG chart downloads in the UI.
+- chart downloads in the UI: SVG and PNG at 300 dpi. Both are rendered on the server with a white background and black text. The PNG has the same physical size as the SVG placed in Word (CSS width ÷ 96 inches) and carries 300 dpi metadata. The chart's own “…” menu in the app exports the on-screen version (96 dpi, current theme); use the download buttons for documents.
 
 User text is kept unchanged inside the model. At spreadsheet-export boundaries, XLSX strings are forced to text and formula-like CSV values are prefixed with an apostrophe to prevent formula execution.
 
@@ -104,4 +104,4 @@ The current formulation assumes constant annual emissions, capture efficiency, a
 
 The rule-based explanations check each plant's start options exactly against the returned schedule (annual hub capacity in every affected year and the remaining cumulative storage). `exact_in_current_schedule` means every alternative start would exceed a named limit with the other connections held fixed; `inferred` means an alternative would still fit, which can only happen when the schedule is not proven optimal. They describe the returned schedule but do not prove solver causality. If solutions remain equal after capture, cost, and earlier-start criteria, CBC may choose any equivalent plant identity.
 
-SVG generation is covered by automated XML checks. Microsoft Word insertion requires a separate manual Office check when Word is available.
+SVG and PNG generation is covered by automated checks (valid XML; PNG signature, 300 dpi metadata and physical size). Microsoft Word insertion requires a separate manual Office check when Word is available.
