@@ -228,14 +228,16 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
             capture_cost = float(capture_cost_decimal)
             if not math.isfinite(cumulative_captured) or not math.isfinite(capture_cost):
                 raise ValueError(f"Plant {plant.id}: derived capture volume or cost is not finite")
+            if cumulative_captured_decimal > storage_capacity_decimal:
+                reasons.add("cumulative storage capacity")
+                continue
+            # The cost floor applies to retained starts only; a start that
+            # storage already excludes must not reject the whole scenario.
             if capture_cost_decimal < Decimal(str(MIN_SOLVER_TOTAL_COST_EURO)):
                 raise ValueError(
                     f"Plant {plant.id}: derived total capture cost for start year "
                     f"{year_index} must be >= {MIN_SOLVER_TOTAL_COST_EURO} Euro"
                 )
-            if cumulative_captured_decimal > storage_capacity_decimal:
-                reasons.add("cumulative storage capacity")
-                continue
 
             decision = (plant.id, year_index)
             plant_has_start = True

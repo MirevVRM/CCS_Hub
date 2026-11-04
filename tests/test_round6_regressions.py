@@ -296,5 +296,22 @@ class ExactResultTotalsTests(unittest.TestCase):
         self.assertEqual(yearly_df["cumulative_storage_used_mt"].iloc[-1], 5001846.993)
 
 
+class PresolveOrderTests(unittest.TestCase):
+    def test_cost_floor_ignores_starts_already_excluded_by_storage(self):
+        model = prepare_model_data(
+            [_plant(1, "Tiny", 1e-4, 1e-9, 5)],
+            SystemParameters(5, 2025, 10.0, 1e-5, 1, 1.0),
+        )
+        self.assertEqual(model.allowed_starts, [])
+        self.assertEqual(model.presolve_reasons[1], ["cumulative storage capacity"])
+
+    def test_cost_floor_still_rejects_retained_tiny_cost_start(self):
+        with self.assertRaisesRegex(ValueError, "derived total capture cost"):
+            prepare_model_data(
+                [_plant(1, "Tiny", 1e-4, 1e-9, 5)],
+                SystemParameters(5, 2025, 10.0, 100.0, 1, 1.0),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
