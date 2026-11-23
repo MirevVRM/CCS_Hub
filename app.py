@@ -5,7 +5,10 @@ import colorsys
 from dataclasses import asdict
 
 import altair as alt
-from chart_export import PNG_EXPORT_DPI, chart_to_png, chart_to_svg
+from chart_export import (
+    PNG_EXPORT_DPI, chart_to_png, chart_to_svg,
+    capture_cost_export_axis, hub_load_export_chart, storage_export_chart,
+)
 
 # Import existing models and optimization logic
 from data_io import (
@@ -46,6 +49,11 @@ st.set_page_config(page_title="CCS Hub Optimization", layout="wide")
 # 0.93 while the model used 0.925. Six significant digits show inputs as
 # entered (0.925, 16.8, 1e-09); the widget value itself is never rounded.
 FLOAT_INPUT_FORMAT = "%.6g"
+RESULT_CONTRACT_VERSION = 2
+OPERATING_POLICY_LABELS = {
+    "early_common_stop": "Early deployment with a common storage stop",
+    "scheduled_starts": "Scheduled starts until retirement or horizon (legacy)",
+}
 
 DEFAULT_SYSTEM_PARAMETERS = {
     "planning_horizon_y": 25,
@@ -54,6 +62,7 @@ DEFAULT_SYSTEM_PARAMETERS = {
     "cumulative_storage_capacity_mt": 500.0,
     "minimum_connection_time_y": 10,
     "capture_efficiency": 0.9,
+    "operating_policy": "early_common_stop",
 }
 
 
@@ -319,6 +328,26 @@ tab_sys, tab_plants, tab_opt, tab_analytics, tab_explain = st.tabs([
 # ----------------- Tab 1: System Parameters -----------------
 with tab_sys:
     st.header("System Settings")
+    policies = list(OPERATING_POLICY_LABELS)
+    policy = st.session_state.sys_params.get("operating_policy", "scheduled_starts")
+    st.session_state.sys_params["operating_policy"] = st.selectbox(
+        "Capture operating policy",
+        policies,
+        index=policies.index(policy),
+        format_func=OPERATING_POLICY_LABELS.get,
+        on_change=clear_state_validation_error,
+    )
+    if st.session_state.sys_params["operating_policy"] == "early_common_stop":
+        st.caption(
+            "Selected sources connect as early as hub throughput allows. Capture stops together "
+            "when storage fills; the final capture year may be partial. Every selected source "
+            "must still meet the minimum actual capture duration."
+        )
+    else:
+        st.caption(
+            "Legacy scenarios without an operating_policy field retain scheduled-start behaviour. "
+            "Capture continues until source retirement or the planning-horizon boundary."
+        )
     
     col1, col2 = st.columns(2)
     
@@ -403,7 +432,10 @@ except (TypeError, ValueError) as exc:
     st.error(f"Current input state is invalid: {exc}")
 if st.session_state.run_results is not None:
     result_fingerprint = st.session_state.run_results.get("input_fingerprint")
-    if result_fingerprint != current_input_fingerprint:
+    if (
+        result_fingerprint != current_input_fingerprint
+        or st.session_state.run_results.get("result_contract_version") != RESULT_CONTRACT_VERSION
+    ):
         st.session_state.run_results = None
         st.session_state.results_stale = True
 
@@ -518,6 +550,7 @@ with tab_opt:
                     "input_fingerprint": current_input_fingerprint,
                     "optimization_diagnostics": outcome.diagnostics,
                     "optimization_status": outcome.status.value,
+                    "result_contract_version": RESULT_CONTRACT_VERSION,
                 }
         except ValueError as e:
             st.error(f"Data validation failed: {e}")
@@ -529,6 +562,14 @@ with tab_opt:
         st.divider()
         res = st.session_state.run_results
         smry = res["summary"]
+        common_stop_policy = getattr(smry, "operating_policy", "scheduled_starts") == "early_common_stop"
+        st.caption(f"Capture policy: {OPERATING_POLICY_LABELS.get(getattr(smry, 'operating_policy', 'scheduled_starts'))}")
+        if common_stop_policy and smry.common_stop_time_y is not None and smry.total_captured_co2_mt > 0:
+            st.info(
+                f"Common capture stop: {smry.common_stop_time_y:.3f} years from the start of the horizon; "
+                f"last capture year: {smry.common_stop_calendar_year}. "
+                f"Storage filled: {'yes' if smry.storage_filled else 'no'}."
+            )
 
         if smry.optimization_status == OptimizationStatus.FEASIBLE_NOT_PROVEN_OPTIMAL.value:
             # The reason differs: time budget, a CBC error or a numerical
@@ -552,7 +593,9 @@ with tab_opt:
         
         st.subheader("Plant Contributions Overview")
         
-        p_df = pd.DataFrame([asdict(p) for p in res["plants"]])
+        p_df = pd.DataFrame([asdict(p) for p in res["plants"]]).drop(
+            columns=["yearly_captured_co2_mt"], errors="ignore",
+        )
         p_df['plant_label'] = p_df.apply(
             lambda row: f"[{int(row['plant_id'])}] {row['plant_name']}", axis=1
         )
@@ -625,14 +668,16 @@ with tab_opt:
             # --- Cost Chart ---
             def get_bar_cost(interactive=True):
                 op = alt.condition(hover, alt.value(1.0), alt.value(0.4)) if interactive else alt.value(1.0)
+                cost_x = alt.X('total_capture_cost_euro:Q',
+                    title='Capture Cost (€)',
+                    scale=alt.Scale(domain=[0, max_cost * 1.30]),
+                    axis=alt.Axis(
+                        labelExpr="datum.value >= 1e9 ? '€' + format(datum.value / 1e9, '.0f') + 'B' : datum.value >= 1e6 ? '€' + format(datum.value / 1e6, '.0f') + 'M' : '€' + format(datum.value, '.0f')",
+                        tickCount=5,
+                    ),
+                ) if interactive else capture_cost_export_axis(max_cost)
                 return alt.Chart(selected_p_df).mark_bar(cornerRadiusEnd=3).encode(
-                    x=alt.X('total_capture_cost_euro:Q', 
-                            title='Capture Cost (€)', 
-                            scale=alt.Scale(domain=[0, max_cost * 1.30]),
-                            axis=alt.Axis(
-                                labelExpr="datum.value >= 1e9 ? '€' + format(datum.value / 1e9, '.0f') + 'B' : datum.value >= 1e6 ? '€' + format(datum.value / 1e6, '.0f') + 'M' : '€' + format(datum.value, '.0f')",
-                                tickCount=5
-                            )),
+                    x=cost_x,
                     y=alt.Y('plant_label:N', sort=sorted_cost, title=None),
                     color=alt.Color('plant_label:N', legend=None, scale=plant_color_scale),
                     opacity=op,
@@ -677,9 +722,13 @@ with tab_opt:
             st.subheader("Plant Outcomes")
             
             # Reformat slightly for better display
-            display_p_df = round_numeric_for_display(
-                p_df[['plant_id', 'plant_name', 'selected', 'start_calendar_year', 'active_years', 'cumulative_captured_co2_mt', 'total_capture_cost_euro']]
-            )
+            outcome_columns = ['plant_id', 'plant_name', 'selected', 'start_calendar_year', 'active_years']
+            if common_stop_policy:
+                outcome_columns += ['capture_duration_y', 'capture_end_calendar_year']
+            outcome_columns += ['cumulative_captured_co2_mt', 'total_capture_cost_euro']
+            display_p_df = round_numeric_for_display(p_df[outcome_columns])
+            if common_stop_policy:
+                display_p_df = display_p_df.rename(columns={'active_years': 'calendar_years_with_capture'})
             st.dataframe(display_p_df, width="stretch")
             
         with col_res2:
@@ -687,6 +736,8 @@ with tab_opt:
             display_y_df = round_numeric_for_display(
                 res["yearly_expanded_df"][['calendar_year', 'hub_load_mtpy', 'free_capacity_mtpy']]
             )
+            if common_stop_policy:
+                display_y_df['peak_hub_throughput_mtpy'] = res["yearly_expanded_df"]['peak_hub_throughput_mtpy']
             st.dataframe(display_y_df, width="stretch")
             
         st.divider()
@@ -740,6 +791,12 @@ with tab_analytics:
         
         # --- GRAPHICS SECTION ---
         st.subheader("Visualizations")
+        if getattr(res["summary"], "operating_policy", "scheduled_starts") == "early_common_stop":
+            st.caption(
+                "Hub bars show annual captured mass divided by one year. A partial final year "
+                "therefore has a lower average load; the yearly table separately reports peak "
+                "instantaneous throughput. Source emissions continue after the common capture stop."
+            )
         
         col_g1, col_g2 = st.columns(2)
         with col_g1:
@@ -783,7 +840,7 @@ with tab_analytics:
                     y=alt.Y('contribution_to_hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
                     color=alt.Color('plant_label:N', title='Plant', scale=plant_color_scale),
                     opacity=op,
-                    tooltip=['plant_id', 'plant_name', 'calendar_year', 'contribution_to_hub_load_mtpy']
+                    tooltip=['plant_id', 'plant_name', 'calendar_year', 'contribution_to_hub_load_mtpy', 'capture_fraction', 'peak_capture_rate_mtpy']
                 )
                 return scaffold + contributions
             
@@ -794,9 +851,10 @@ with tab_analytics:
             )
             # Layer and display
             chart_hub_ui = apply_universal_chart_formatting((get_hub_chart(True).add_params(hover_plant) + rule_chart).properties(title="Hub Load Contributions by Plant (Stacked)"))
-            chart_hub_export = apply_universal_chart_formatting((get_hub_chart(False) + rule_chart).properties(
-                title="Hub Load Contributions by Plant (Stacked)", width=900, height=450
-            ), force_black=True)
+            chart_hub_export = apply_universal_chart_formatting(
+                hub_load_export_chart(active_only_df, hub_timeline_df, plant_color_scale),
+                force_black=True,
+            )
             
             st.altair_chart(chart_hub_ui, width="stretch")
             render_download_button(chart_hub_export, "hub_load.svg", "dl_hub")
@@ -817,7 +875,6 @@ with tab_analytics:
                 ), base
             
             area_chart_ui, base_area_ui = get_area_chart(True)
-            area_chart_export, _ = get_area_chart(False)
 
             # Interactive elements for UI only
             selectors = alt.Chart(ye_df).mark_point().encode(
@@ -855,9 +912,10 @@ with tab_analytics:
                 ).encode(x=alt.X('calendar_year:O'), y=alt.Y('cumulative_storage_used_mt:Q'), text='text:N')
             
             chart_area_ui = apply_universal_chart_formatting((area_chart_ui + selectors + storage_rule + limit_text + rules + points + get_used_text(ui_text_color())).properties(title="Cumulative Storage Used vs. Capacity"))
-            chart_area_export = apply_universal_chart_formatting((area_chart_export + storage_rule + limit_text + get_used_text('#000000')).properties(
-                title="Cumulative Storage Used vs. Capacity", width=900, height=450
-            ), force_black=True)
+            chart_area_export = apply_universal_chart_formatting(
+                storage_export_chart(ye_df, sys_params['cumulative_storage_capacity_mt']),
+                force_black=True,
+            )
             
             st.altair_chart(chart_area_ui, width="stretch")
             render_download_button(chart_area_export, "cumulative_storage.svg", "dl_area")
@@ -982,8 +1040,11 @@ with tab_explain:
                        facts_md += f"| Remaining life at start | {rem_life if rem_life else 'N/A'} years |\n"
                        
                        facts_md += f"| Minimum connection time | {st.session_state.sys_params['minimum_connection_time_y']} years |\n"
-                       facts_md += f"| Active years | {exp.active_years if exp.active_years else 'N/A'} |\n"
-                       facts_md += f"| Annual captured CO2 | {exp.annual_captured_co2_mtpy:.3f} Mt/y |\n"
+                       facts_md += f"| Calendar years with capture | {exp.active_years if exp.active_years else 'N/A'} |\n"
+                       if exp.capture_duration_y is not None:
+                           facts_md += f"| Actual capture duration | {exp.capture_duration_y:.3f} years |\n"
+                           facts_md += f"| Last capture year | {exp.capture_end_calendar_year if exp.capture_end_calendar_year is not None else 'N/A'} |\n"
+                       facts_md += f"| Nominal annual capture rate | {exp.annual_captured_co2_mtpy:.3f} Mt/y |\n"
                        
                        min_stor_req = exp.annual_captured_co2_mtpy * st.session_state.sys_params['minimum_connection_time_y'] if exp.annual_captured_co2_mtpy else 0.0
                        facts_md += f"| Min. storage requirement | {min_stor_req:.3f} Mt |\n"
@@ -1021,7 +1082,10 @@ with tab_explain:
                                    st.markdown(f"- **Blocked earlier years in current schedule:** {block_str}")
                                else:
                                    if exp.status == "Selected":
-                                       st.markdown("- **Blocked earlier years in current schedule:** None (Likely equivalent optimum)")
+                                       if getattr(summary, "operating_policy", "scheduled_starts") == "early_common_stop":
+                                           st.markdown("- **Capacity-blocked earlier years:** Not established by this check")
+                                       else:
+                                           st.markdown("- **Blocked earlier years in current schedule:** None (Likely equivalent optimum)")
                                    else:
                                        st.markdown("- **Blocked earlier years in current schedule:** None")
                                        

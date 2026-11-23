@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from analytics import build_result_analytics
@@ -54,6 +55,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Destination JSON file (default: results.json).",
     )
     parser.add_argument(
+        "--operating-policy",
+        choices=("scheduled_starts", "early_common_stop"),
+        help="Override the scenario's capture operating policy.",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Allow replacing an existing output file.",
@@ -89,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_INPUT_ERROR
 
     try:
+        if args.operating_policy is not None:
+            system = replace(system, operating_policy=args.operating_policy)
         validate_input_data(plants, system)
         model_data = prepare_model_data(plants, system)
     except ValueError as exc:

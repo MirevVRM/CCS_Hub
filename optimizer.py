@@ -163,6 +163,7 @@ def _co2_power_of_ten_scale(maximum_mt: float, target: float) -> float:
 
 def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
     validate_input_data(plants, sys)
+    early_common_stop = sys.operating_policy == "early_common_stop"
     annual_capacity_decimal = Decimal(str(sys.annual_hub_capacity_mtpy))
     storage_capacity_decimal = Decimal(str(sys.cumulative_storage_capacity_mt))
 
@@ -204,6 +205,13 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
             reasons.add("annual hub capacity")
             presolve_reasons[plant.id] = sorted(reasons)
             continue
+        if early_common_stop:
+            with localcontext() as decimal_context:
+                decimal_context.prec = 100
+                minimum_captured = captured_decimal * sys.minimum_connection_time_y
+            if minimum_captured > storage_capacity_decimal:
+                presolve_reasons[plant.id] = ["minimum capture duration before storage fills"]
+                continue
 
         for year_index in range(1, sys.planning_horizon_y + 1):
             life_at_start = plant.remaining_life_y - (year_index - 1)
@@ -228,7 +236,7 @@ def prepare_model_data(plants: List[Plant], sys: SystemParameters) -> ModelData:
             capture_cost = float(capture_cost_decimal)
             if not math.isfinite(cumulative_captured) or not math.isfinite(capture_cost):
                 raise ValueError(f"Plant {plant.id}: derived capture volume or cost is not finite")
-            if cumulative_captured_decimal > storage_capacity_decimal:
+            if not early_common_stop and cumulative_captured_decimal > storage_capacity_decimal:
                 reasons.add("cumulative storage capacity")
                 continue
             # The cost floor applies to retained starts only; a start that
@@ -1114,6 +1122,13 @@ def _physical_violation_covers(
 def _solution_invariant_error(
     model_data: ModelData, solution: Dict[Tuple[int, int], float]
 ) -> Optional[str]:
+    if model_data.sys.operating_policy == "early_common_stop":
+        from early_deployment import evaluate_early_schedule
+        try:
+            evaluate_early_schedule(model_data, solution)
+        except ValueError as exc:
+            return str(exc)
+        return None
     violations = _physical_violation_covers(model_data, solution)
     return violations[0][0] if violations else None
 
@@ -1151,6 +1166,12 @@ def solve_optimization(
     solver_time_limit_seconds: Optional[float] = None,
 ) -> OptimizationOutcome:
     """Solve capture, cost, and tie-break objectives lexicographically."""
+    if model_data.sys.operating_policy == "early_common_stop":
+        from early_deployment import solve_early_deployment
+        return solve_early_deployment(
+            model_data, log_callback=log_callback,
+            solver_time_limit_seconds=solver_time_limit_seconds,
+        )
 
     if solver_time_limit_seconds is None:
         workflow_time_budget_seconds = float(SOLVER_TIME_LIMIT_SECONDS)
@@ -2130,6 +2151,12 @@ def generate_results(
     optimization_status: OptimizationStatus | str = OptimizationStatus.OPTIMAL,
     optimization_message: Optional[str] = None,
 ) -> Tuple[List[PlantOptResult], List[YearlyOptResult], SystemSummaryResult]:
+    if model_data.sys.operating_policy == "early_common_stop":
+        from early_deployment import generate_early_results
+        return generate_early_results(
+            model_data, solution, optimization_status=optimization_status,
+            optimization_message=optimization_message,
+        )
     invariant_error = _solution_invariant_error(model_data, solution)
     if invariant_error:
         raise ValueError(f"Invalid solver solution: {invariant_error}")

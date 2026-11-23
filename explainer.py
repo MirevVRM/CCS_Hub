@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from typing import List, Optional
 import pandas as pd
 from models import Plant, SystemParameters, PlantOptResult
@@ -20,6 +21,9 @@ class DecisionExplanation:
     remaining_life_at_earliest: Optional[int] = None
     remaining_life_at_selected: Optional[int] = None
     active_years: Optional[int] = None
+    capture_duration_y: Optional[float] = None
+    capture_end_time_y: Optional[float] = None
+    capture_end_calendar_year: Optional[int] = None
     annual_captured_co2_mtpy: Optional[float] = None
     max_possible_cumulative_co2_mt: Optional[float] = None
     cumulative_captured_co2_mt: Optional[float] = None
@@ -47,6 +51,10 @@ def generate_explanations(plants: List[Plant],
     explanations = []
     if model_data is None:
         model_data = prepare_model_data(plants, sys_params)
+    if getattr(sys_params, "operating_policy", "scheduled_starts") == "early_common_stop":
+        return _generate_common_stop_explanations(
+            plants, opt_results, sys_params, yearly_expanded_df, model_data,
+        )
     starts_by_plant: dict[int, list[int]] = {}
     for plant_id, start in model_data.allowed_starts:
         starts_by_plant.setdefault(plant_id, []).append(sys_params.start_year + start - 1)
@@ -263,4 +271,106 @@ def generate_explanations(plants: List[Plant],
                 
             explanations.append(exp)
 
+    return explanations
+
+
+def _generate_common_stop_explanations(
+    plants, opt_results, sys_params, yearly_expanded_df, model_data,
+) -> List[DecisionExplanation]:
+    """Describe actual deployment without assuming fixed full-life capture."""
+    by_id = {result.plant_id: result for result in opt_results}
+    efficiency = Fraction(str(sys_params.capture_efficiency))
+    rates = {plant.id: Fraction(str(plant.co2_flow_mtpy)) * efficiency for plant in plants}
+    capacity = Fraction(str(sys_params.annual_hub_capacity_mtpy))
+    storage = Fraction(str(sys_params.cumulative_storage_capacity_mt))
+    starts = {}
+    for plant_id, start in model_data.allowed_starts:
+        starts.setdefault(plant_id, []).append(sys_params.start_year + start - 1)
+
+    def captured(result, year):
+        profile = result.yearly_captured_co2_mt or {}
+        return profile.get(year, profile.get(str(year), 0.0))
+
+    explanations = []
+    for plant in plants:
+        result = by_id.get(plant.id)
+        feasible = sorted(starts.get(plant.id, []))
+        rate = rates[plant.id]
+        selected = bool(result and result.selected)
+        duration = getattr(result, "capture_duration_y", None) if result else None
+        minimum_possible = min(plant.remaining_life_y, sys_params.planning_horizon_y) >= sys_params.minimum_connection_time_y
+        passes_minimum = duration >= sys_params.minimum_connection_time_y if selected and duration is not None else minimum_possible
+        exp = DecisionExplanation(
+            plant_id=plant.id, plant_name=plant.name,
+            status="Selected" if selected else ("Not Selected" if feasible else "Filtered Out Early"),
+            reason_type="exact" if selected or not feasible else "inferred",
+            explanation_text="",
+            earliest_feasible_start=feasible[0] if feasible else None,
+            latest_feasible_start=feasible[-1] if feasible else None,
+            actual_selected_start=result.start_calendar_year if selected else None,
+            remaining_life_at_earliest=plant.remaining_life_y - (feasible[0] - sys_params.start_year) if feasible else None,
+            remaining_life_at_selected=plant.remaining_life_y - (result.start_calendar_year - sys_params.start_year) if selected else None,
+            active_years=result.active_years if selected else None,
+            capture_duration_y=duration,
+            capture_end_time_y=getattr(result, "capture_end_time_y", None) if selected else None,
+            capture_end_calendar_year=getattr(result, "capture_end_calendar_year", None) if selected else None,
+            annual_captured_co2_mtpy=float(rate),
+            max_possible_cumulative_co2_mt=float(min(storage, rate * min(plant.remaining_life_y, sys_params.planning_horizon_y))),
+            cumulative_captured_co2_mt=result.cumulative_captured_co2_mt if selected else 0.0,
+            capture_cost_euro_per_t=plant.capture_cost_euro_per_t,
+            total_capture_cost_euro=result.total_capture_cost_euro if selected else None,
+            passes_min_connection=passes_minimum,
+            passes_hub_capacity_alone=rate <= capacity,
+            passes_storage_capacity_alone=rate * sys_params.minimum_connection_time_y <= storage,
+            has_feasible_starts=bool(feasible), selected_in_final_optimum=selected,
+            feasible_start_count=len(feasible), blocked_earlier_years=[],
+        )
+        if not feasible:
+            reasons = ", ".join(model_data.presolve_reasons.get(plant.id, []))
+            exp.explanation_text = f"No connection year satisfies the standalone constraints ({reasons})."
+        elif selected:
+            earlier = [year for year in feasible if year < result.start_calendar_year]
+            blocked = []
+            for year in earlier:
+                occupied = sum(
+                    rates[other.plant_id]
+                    for other in opt_results
+                    if other.plant_id != plant.id and other.selected and captured(other, year) > 0
+                )
+                if occupied + rate > capacity:
+                    blocked.append(year)
+            exp.blocked_earlier_years = blocked
+            if not earlier:
+                deployment = f"Connected at the earliest admissible year ({result.start_calendar_year})."
+            elif len(blocked) == len(earlier):
+                deployment = (
+                    f"Connected in {result.start_calendar_year}; every earlier admissible year "
+                    "lacked sufficient instantaneous hub capacity with the other connections held fixed."
+                )
+                exp.reason_type = "exact_in_current_schedule"
+            else:
+                deployment = (
+                    f"Connected in {result.start_calendar_year}. This rule-based check does not "
+                    "establish a capacity justification for every earlier admissible year."
+                )
+                exp.reason_type = "inferred"
+            exp.explanation_text = (
+                f"{deployment} Actual capture duration is {duration:.3f} years across "
+                f"{result.active_years} calendar-year interval(s), ending in {result.capture_end_calendar_year}. "
+                f"The minimum actual duration is {sys_params.minimum_connection_time_y} years."
+            )
+            end = result.capture_end_time_y
+            if end < min(plant.remaining_life_y, sys_params.planning_horizon_y):
+                exp.explanation_text += " Capture ends at the common storage stop; the industrial source continues generating emissions."
+            elif plant.remaining_life_y <= sys_params.planning_horizon_y:
+                exp.explanation_text += " Capture ends when the source reaches the end of its remaining operating life."
+            else:
+                exp.explanation_text += " Capture ends at the planning-horizon boundary."
+        else:
+            exp.explanation_text = (
+                "Not selected in the returned lexicographic schedule. Source selection, capacity-justified "
+                "start years and the common storage stop are evaluated jointly. An isolated cost or "
+                "capacity cause is not established by this rule-based explanation."
+            )
+        explanations.append(exp)
     return explanations

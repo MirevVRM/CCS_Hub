@@ -37,6 +37,8 @@ SYSTEM_PARAMETER_FIELDS = (
     "minimum_connection_time_y",
     "capture_efficiency",
 )
+SYSTEM_PARAMETER_OPTIONAL_FIELDS = ("operating_policy",)
+OPERATING_POLICIES = ("scheduled_starts", "early_common_stop")
 
 PLANT_REQUIRED_FIELDS = (
     "id",
@@ -132,6 +134,11 @@ def _validate_derived_finite(label: str, *values: float | int) -> float:
 def parse_system_parameters(data: Mapping[str, Any], context: str = "system_parameters") -> SystemParameters:
     data = _require_mapping(data, context)
     _require_fields(data, SYSTEM_PARAMETER_FIELDS, context)
+    policy = data.get("operating_policy", "scheduled_starts")
+    if not isinstance(policy, str) or policy not in OPERATING_POLICIES:
+        raise ValueError(
+            f"{context}.operating_policy must be one of: " + ", ".join(OPERATING_POLICIES)
+        )
     system = SystemParameters(
         planning_horizon_y=require_integer(
             data["planning_horizon_y"],
@@ -169,6 +176,7 @@ def parse_system_parameters(data: Mapping[str, Any], context: str = "system_para
             minimum=MIN_MODEL_VALUE,
             maximum=1.0,
         ),
+        operating_policy=policy,
     )
     return system
 
@@ -246,7 +254,7 @@ def validate_input_data(plants: list[Plant], system: SystemParameters | None) ->
 
     if system is not None:
         normalized_system = parse_system_parameters(vars(system))
-        for field in SYSTEM_PARAMETER_FIELDS:
+        for field in (*SYSTEM_PARAMETER_FIELDS, *SYSTEM_PARAMETER_OPTIONAL_FIELDS):
             setattr(system, field, getattr(normalized_system, field))
 
     seen_ids: set[int] = set()

@@ -16,6 +16,7 @@ import pandas as pd
 from models import Plant, SystemParameters, PlantOptResult, YearlyOptResult, SystemSummaryResult
 from validation import (
     SYSTEM_PARAMETER_FIELDS,
+    SYSTEM_PARAMETER_OPTIONAL_FIELDS,
     parse_plants,
     parse_scenario_payload,
     parse_system_parameters,
@@ -50,7 +51,10 @@ def print_results(plant_results: List[PlantOptResult], yearly_results: List[Year
         if pr.selected:
             print(f"  -> Start Year: {pr.start_calendar_year} (Index: {pr.start_year_index})")
             print(f"  -> Active Years: {pr.active_years}")
-            print(f"  -> Annual Captured CO2: {pr.annual_captured_co2_mtpy:.3f} Mt/y (Remaining: {pr.annual_residual_co2_mtpy:.3f} Mt/y)")
+            if getattr(pr, "capture_duration_y", None) is not None:
+                print(f"  -> Capture Duration: {pr.capture_duration_y:.3f} years (last capture year: {pr.capture_end_calendar_year})")
+            rate_label = "Nominal Annual Captured CO2" if getattr(pr, "capture_duration_y", None) is not None else "Annual Captured CO2"
+            print(f"  -> {rate_label}: {pr.annual_captured_co2_mtpy:.3f} Mt/y (Remaining: {pr.annual_residual_co2_mtpy:.3f} Mt/y)")
             print(f"  -> Cumul. Captured CO2: {pr.cumulative_captured_co2_mt:.3f} Mt (Remaining: {pr.cumulative_residual_co2_mt:.3f} Mt)")
             print(f"  -> Total Capture Cost: {pr.total_capture_cost_euro:,.2f} Euro")
         print("-" * 80)
@@ -67,6 +71,10 @@ def print_results(plant_results: List[PlantOptResult], yearly_results: List[Year
     print("SYSTEM SUMMARY:")
     print("="*80)
     print(f"Optimization Status: {summary.optimization_status}")
+    print(f"Operating Policy: {getattr(summary, 'operating_policy', 'scheduled_starts')}")
+    if getattr(summary, "common_stop_time_y", None) is not None and summary.total_captured_co2_mt > 0:
+        print(f"Common Capture Stop: {summary.common_stop_time_y:.3f} years from horizon start (last capture year: {summary.common_stop_calendar_year})")
+        print(f"Storage Filled: {summary.storage_filled}")
     if summary.optimization_message:
         print(f"Optimization Note: {summary.optimization_message}")
     print(f"Total Captured CO2: {summary.total_captured_co2_mt:.3f} Mt")
@@ -223,7 +231,7 @@ def load_scenario_from_excel(file_stream) -> Tuple[List[Plant], SystemParameters
         actual_parameters = set(rows_by_parameter)
         required_parameters = set(SYSTEM_PARAMETER_FIELDS)
         missing = sorted(required_parameters - actual_parameters)
-        unexpected = sorted(actual_parameters - required_parameters)
+        unexpected = sorted(actual_parameters - required_parameters - set(SYSTEM_PARAMETER_OPTIONAL_FIELDS))
         if missing or unexpected:
             parts = []
             if missing:
@@ -258,6 +266,21 @@ def load_plants_from_csv(file_stream) -> List[Plant]:
     except Exception as e:
         raise ValueError(f"Error parsing Plants CSV: {e}") from e
 
+def _plant_results_dataframe(plant_results) -> pd.DataFrame:
+    """Represent a nested annual profile as JSON text in flat spreadsheet cells."""
+    rows = []
+    for result in plant_results:
+        row = dataclasses.asdict(result)
+        profile = row.get("yearly_captured_co2_mt")
+        if profile is not None:
+            row["yearly_captured_co2_mt"] = json.dumps(
+                {str(year): mass for year, mass in profile.items()},
+                sort_keys=True, allow_nan=False,
+            )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def save_results_to_excel(plant_results, yearly_results, summary, plant_year_df, yearly_expanded_df, explanations, file_stream):
     with pd.ExcelWriter(
         file_stream,
@@ -267,7 +290,7 @@ def save_results_to_excel(plant_results, yearly_results, summary, plant_year_df,
         summary_df = pd.DataFrame([dataclasses.asdict(summary)])
         summary_df.to_excel(writer, sheet_name="Summary", index=False)
         
-        pr_df = pd.DataFrame([dataclasses.asdict(pr) for pr in plant_results])
+        pr_df = _plant_results_dataframe(plant_results)
         pr_df.to_excel(writer, sheet_name="PlantResults", index=False)
         
         yearly_expanded_df.to_excel(writer, sheet_name="YearlyResults", index=False)
@@ -281,7 +304,7 @@ def save_results_to_csv_zip(plant_results, yearly_results, summary, plant_year_d
         summary_df = pd.DataFrame([dataclasses.asdict(summary)])
         zf.writestr('summary.csv', _spreadsheet_safe_dataframe(summary_df).to_csv(index=False))
         
-        pr_df = pd.DataFrame([dataclasses.asdict(pr) for pr in plant_results])
+        pr_df = _plant_results_dataframe(plant_results)
         zf.writestr('plant_results.csv', _spreadsheet_safe_dataframe(pr_df).to_csv(index=False))
         
         zf.writestr('yearly_results.csv', _spreadsheet_safe_dataframe(yearly_expanded_df).to_csv(index=False))
@@ -312,9 +335,9 @@ def create_excel_template() -> io.BytesIO:
         sys_data = {
             "Parameter": [
                 "planning_horizon_y", "start_year", "annual_hub_capacity_mtpy", 
-                "cumulative_storage_capacity_mt", "minimum_connection_time_y", "capture_efficiency"
+                "cumulative_storage_capacity_mt", "minimum_connection_time_y", "capture_efficiency", "operating_policy"
             ],
-            "Value": [25, 2025, 50.0, 1000.0, 10, 0.9]
+            "Value": [25, 2025, 50.0, 1000.0, 10, 0.9, "early_common_stop"]
         }
         pd.DataFrame(sys_data).to_excel(writer, sheet_name="SystemParameters", index=False)
         
