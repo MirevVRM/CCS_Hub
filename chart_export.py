@@ -44,6 +44,7 @@ def hub_load_export_chart(
     *,
     width: int = 900,
     height: int = 450,
+    load_axis_title: str = 'Hub Load (Mt/y)',
 ) -> alt.LayerChart:
     """Build the document version with a spaced legend and full-width limit."""
     years = sorted(int(year) for year in timeline['calendar_year'].unique())
@@ -68,11 +69,11 @@ def hub_load_export_chart(
         scale=alt.Scale(domain=years, paddingInner=0.04, paddingOuter=0),
     )
     scaffold = alt.Chart(timeline).mark_bar(opacity=0).encode(
-        x=x, y=alt.Y('hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
+        x=x, y=alt.Y('hub_load_mtpy:Q', title=load_axis_title),
     )
     bars = alt.Chart(active_plants).mark_bar().encode(
         x=x,
-        y=alt.Y('contribution_to_hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
+        y=alt.Y('contribution_to_hub_load_mtpy:Q', title=load_axis_title),
         color=alt.Color('plant_label:N', scale=plant_color_scale, legend=plant_legend),
         order=alt.Order('plant_id:Q', sort='ascending'),
     )
@@ -135,7 +136,7 @@ def storage_export_chart(
         color='#d62728', size=14,
     ).encode(x=x, y='limit:Q', text='text:N')
     final = data.iloc[[-1]].copy()
-    final['text'] = final['cumulative_storage_used_mt'].map(lambda value: f'{value:.2f} Mt')
+    final['text'] = final['cumulative_storage_used_mt'].map(lambda value: f'{value:.3f} Mt')
     used_label = alt.Chart(final).mark_text(
         align='right', baseline='bottom', dx=-7, dy=-10,
         color='#000000', size=14,

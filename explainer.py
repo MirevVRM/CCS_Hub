@@ -3,6 +3,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 from typing import List, Optional
 import pandas as pd
+from early_deployment import EarlyScheduleEvaluation, evaluate_result_schedule
 from models import Plant, SystemParameters, PlantOptResult
 from optimizer import ModelData, prepare_model_data
 
@@ -46,14 +47,16 @@ def generate_explanations(plants: List[Plant],
                           sys_params: SystemParameters, 
                           yearly_expanded_df: pd.DataFrame,
                           total_storage_remaining: float, *,
-                          model_data: ModelData | None = None) -> List[DecisionExplanation]:
+                          model_data: ModelData | None = None,
+                          early_schedule: EarlyScheduleEvaluation | None = None) -> List[DecisionExplanation]:
     
     explanations = []
     if model_data is None:
         model_data = prepare_model_data(plants, sys_params)
     if getattr(sys_params, "operating_policy", "scheduled_starts") == "early_common_stop":
         return _generate_common_stop_explanations(
-            plants, opt_results, sys_params, yearly_expanded_df, model_data,
+            plants, opt_results, sys_params, model_data,
+            early_schedule if early_schedule is not None else evaluate_result_schedule(model_data, opt_results),
         )
     starts_by_plant: dict[int, list[int]] = {}
     for plant_id, start in model_data.allowed_starts:
@@ -275,7 +278,7 @@ def generate_explanations(plants: List[Plant],
 
 
 def _generate_common_stop_explanations(
-    plants, opt_results, sys_params, yearly_expanded_df, model_data,
+    plants, opt_results, sys_params, model_data, evaluation,
 ) -> List[DecisionExplanation]:
     """Describe actual deployment without assuming fixed full-life capture."""
     by_id = {result.plant_id: result for result in opt_results}
@@ -359,9 +362,12 @@ def _generate_common_stop_explanations(
                 f"{result.active_years} calendar-year interval(s), ending in {result.capture_end_calendar_year}. "
                 f"The minimum actual duration is {sys_params.minimum_connection_time_y} years."
             )
-            end = result.capture_end_time_y
-            if end < min(plant.remaining_life_y, sys_params.planning_horizon_y):
+            operating_end = min(plant.remaining_life_y, sys_params.planning_horizon_y)
+            if evaluation.stop_time < operating_end:
                 exp.explanation_text += " Capture ends at the common storage stop; the industrial source continues generating emissions."
+            elif evaluation.storage_filled and evaluation.stop_time == operating_end:
+                boundary = "source retirement" if plant.remaining_life_y <= sys_params.planning_horizon_y else "the planning-horizon boundary"
+                exp.explanation_text += f" Storage fills exactly at {boundary}."
             elif plant.remaining_life_y <= sys_params.planning_horizon_y:
                 exp.explanation_text += " Capture ends when the source reaches the end of its remaining operating life."
             else:

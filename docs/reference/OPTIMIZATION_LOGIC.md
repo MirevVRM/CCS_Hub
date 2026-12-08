@@ -36,7 +36,7 @@ All values pass the same strict finite/type/range validation before model prepar
 - Monetary decision costs are computed from validated decimal inputs and converted into GCD-reduced positive integer weights. This preserves the ordering of all feasible schedules.
 - If the full cost range is too wide, a normalized objective is used only for a conditioning pass that supplies a feasible cost upper bound. Because all decision costs are positive, a decision whose individual cost exceeds that bound cannot belong to a cheaper schedule and is safely excluded before the exact integer objective is rebuilt.
 - If the largest possible selected weight sum is below 1000, the cost fits in a single integer digit. Larger sums use base-1000 equations. Stage 2 minimizes the digits from most to least significant so that MPS serialization preserves monetary differences.
-- Stage 3 fixes the Stage 2 cost as a small integer equality or fixes each proven cost digit. It then maximizes connected plant-years `sum(T + 1 − t)` and verifies that the returned schedule has the same cost.
+- Stage 3 fixes the Stage 2 cost as a small integer equality or fixes each proven cost digit. It then maximizes the horizon-weighted connection score `sum(T + 1 − t)` (years from connection to the horizon end, irrespective of retirement) and verifies that the returned schedule has the same cost.
 - Rounding occurs only in presentation copies; model data and exported numeric values are not rounded.
 
 Values outside this contract, or combinations whose derived capture/cost falls below it, are rejected before PuLP/CBC rather than being interpreted as zero.
@@ -98,7 +98,7 @@ Stage 2 and Stage 3 fix every GCD-reduced Stage 1 target digit regardless of how
 
 ### Stage 3 — earlier-start tie-breaker
 
-Maximize connected plant-years inside the horizon:
+Maximize the horizon-weighted connection score (years from each connection to the horizon end, irrespective of retirement or a storage stop):
 
 `S = sum_p,t (T + 1 − t) × x_p,t`
 

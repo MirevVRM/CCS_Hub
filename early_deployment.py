@@ -148,6 +148,12 @@ def evaluate_early_schedule(model_data: ModelData, solution: Mapping) -> EarlySc
     return _evaluate(context, _selected_starts(context, solution))
 
 
+def evaluate_result_schedule(model_data: ModelData, results: list[PlantOptResult]) -> EarlyScheduleEvaluation:
+    """Recover exact annual masses and stopping time from exported connection decisions."""
+    selected = {(row.plant_id, row.start_year_index): 1 for row in results if row.selected}
+    return evaluate_early_schedule(model_data, selected)
+
+
 def _earliest_extension(context: _Context, evaluation: EarlyScheduleEvaluation, pid: int):
     # Moving a continuous stream earlier only adds it before its actual start.
     # It must therefore start after the last conflicting nominal-capacity year.
@@ -194,7 +200,8 @@ def solve_early_deployment(model_data: ModelData, log_callback=None, *, solver_t
     state_limit_reached = False
     log(f'Exact early-deployment search with {len(context.eligible)} eligible sources; a common fractional storage stop is allowed.')
     while pending:
-        if monotonic() >= deadline:
+        # With no admissible sources, the empty schedule already proves all three objectives.
+        if context.eligible and monotonic() >= deadline:
             deadline_exhausted = True
             break
         state = pending.pop()

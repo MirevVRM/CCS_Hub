@@ -6,7 +6,7 @@ The tool schedules industrial CO₂ capture connections to a shared hub. Its opt
 
 1. maximize captured CO₂;
 2. minimize monetary capture cost without reducing the Stage 1 optimum;
-3. prefer earlier starts only among solutions that preserve both capture and cost: maximize connected plant-years inside the horizon, `sum(horizon + 1 − start index)` over selected plants.
+3. prefer earlier starts only among solutions that preserve both capture and cost: maximize the horizon-weighted connection score `sum(horizon + 1 − start index)` over selected plants, i.e. the years from each connection to the horizon end, irrespective of retirement or a storage stop. One early connection can outweigh two late ones.
 
 The model enforces annual hub capacity, cumulative storage capacity, remaining plant life, and minimum connection duration.
 
@@ -85,6 +85,17 @@ python main.py cases/case_3.xlsx --output pavlodar.results.json
 | Pavlodar (`case_3.xlsx`) | 5 of 9 | 250.000 Mt | EUR 23,695.17 million (2023) | EUR 94.78/t (2023) |
 
 In the illustrative case the steel mill starts in 2040. In the Pavlodar scenario all five selected groups start in 2025. The 10.4 Mt/y hub and 250 Mt storage limits give a common stop 24.049518 years after the start of the horizon.
+
+### Reproducing the manuscript figures
+
+Figures are produced by the web UI download buttons (SVG and 300 dpi PNG):
+
+1. `python -m streamlit run app.py`, then in the sidebar upload `cases/case_2.xlsx` (illustrative case, Figures 1, 2, 5–8) or `cases/case_3.xlsx` (Pavlodar, Figures 3, 4, 9–12) and press **Load Uploaded File**.
+2. **🏭 Plants Configuration** → switch on **Show source input charts** → download `source_flows` (Figure 1 / 3) and `unit_capture_costs` (Figure 2 / 4). These charts show every candidate source.
+3. **🚀 Optimization Summary** → **Run Lexicographic Optimization** → download `co2_share` (Figure 7 / 11) and `cost_share` (Figure 8 / 12). These charts show connected sources only.
+4. **📊 Detailed Analytics** → download `hub_load` (Figure 5 / 9) and `cumulative_storage` (Figure 6 / 10). When the schedule contains a partial final year, the hub-load axis reads “Calendar-year average captured CO₂ (Mt/y)”.
+
+Source colours are assigned by descending gross flow, so a source keeps the same colour in the input and result charts of its case.
 
 The CLI refuses to replace an existing output unless `--force` is given; this is checked before the optimization starts. Input, validation, optimization, and output failures return distinct non-zero exit codes. Exit code `6` means a feasible result was exported but full lexicographic optimality was not proven. JSON output is written atomically. Console rendering (CLI, and solver progress lines in any host such as the UI) uses a controlled replacement fallback when the active output encoding cannot represent a character such as `₂` or a Unicode plant name; the original Unicode remains unchanged in inputs and exports. When every plant is excluded during presolve, the CLI exports a zero-capture schedule with status `no_allowed_starts` and exits successfully. The summary and Decision Explanations identify the limiting constraints.
 

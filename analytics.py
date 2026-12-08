@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from typing import List, Tuple
 
 import pandas as pd
 
+from early_deployment import evaluate_result_schedule
 from explainer import DecisionExplanation, generate_explanations
 from models import PlantOptResult, SystemSummaryResult, YearlyOptResult
 from optimizer import ModelData
@@ -55,6 +57,7 @@ def build_result_analytics(
     storage_limit = Decimal(str(model_data.sys.cumulative_storage_capacity_mt))
     cumulative_used: list[float] = []
     storage_remaining: list[float] = []
+    early_schedule = evaluate_result_schedule(model_data, plant_results) if common_stop else None
     if common_stop:
         for year in yearly_results:
             used = getattr(year, "cumulative_storage_used_mt", None)
@@ -86,10 +89,13 @@ def build_result_analytics(
     flat_rows = []
     for result in plant_results:
         source = source_by_id[result.plant_id]
-        cumulative_captured = Decimal(0) if common_stop else 0.0
+        cumulative_captured = 0
         capture_profile = getattr(result, "yearly_captured_co2_mt", None)
         if common_stop and capture_profile is None:
             raise ValueError("Common-stop plant results require a yearly capture profile")
+        if common_stop:
+            gross_flow = Fraction(str(source.co2_flow_mtpy))
+            exact_profile = early_schedule.plant_year_capture.get(result.plant_id)
         for year in yearly_results:
             operating = year.year_index <= min(
                 source.remaining_life_y,
@@ -110,20 +116,18 @@ def build_result_analytics(
                 captured = float(capture_profile.get(
                     year.calendar_year, capture_profile.get(str(year.calendar_year), 0.0)
                 ))
+                quantity = exact_profile[year.year_index - 1] if exact_profile is not None else 0
+                if captured != float(quantity):
+                    raise ValueError(f"Capture profile for plant {result.plant_id} disagrees with its schedule in {year.calendar_year}")
+                # Near 100% capture, subtracting rounded public masses can erase the residual.
+                residual = float(gross_flow - quantity) if operating else 0.0
+                cumulative_captured += quantity
                 capture_active = captured > 0.0
             else:
                 captured = result.annual_captured_co2_mtpy if nominal_active else 0.0
                 capture_active = nominal_active
-            residual = generated - captured
-            cumulative_captured += Decimal(str(captured)) if common_stop else captured
-            cumulative_value = float(cumulative_captured)
-            if common_stop and (
-                not result.selected
-                or year.calendar_year >= result.capture_end_calendar_year
-            ):
-                # The final per-plant total was converted from exact arithmetic
-                # once by the solver; don't recreate its last bit by summing floats.
-                cumulative_value = result.cumulative_captured_co2_mt
+                residual = generated - captured
+                cumulative_captured += captured
             fraction = (
                 captured / result.annual_captured_co2_mtpy
                 if capture_active and result.annual_captured_co2_mtpy > 0 else 0.0
@@ -142,7 +146,7 @@ def build_result_analytics(
                     "peak_capture_rate_mtpy": result.annual_captured_co2_mtpy if capture_active else 0.0,
                     "residual_co2_mtpy": residual,
                     "contribution_to_hub_load_mtpy": captured,
-                    "cumulative_captured_to_date_by_plant": cumulative_value,
+                    "cumulative_captured_to_date_by_plant": float(cumulative_captured),
                 }
             )
     plant_year_df = pd.DataFrame(flat_rows)
@@ -153,6 +157,7 @@ def build_result_analytics(
         yearly_df,
         summary.storage_remaining_mt,
         model_data=model_data,
+        early_schedule=early_schedule,
     )
     return (
         plant_results,

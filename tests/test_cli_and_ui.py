@@ -9,12 +9,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+from chart_export import chart_to_svg
 from main import EXIT_INPUT_ERROR, EXIT_OUTPUT_ERROR, main
 
 
@@ -110,6 +112,36 @@ class StreamlitStateTests(unittest.TestCase):
     def run_optimization(app):
         button = next(button for button in app.button if button.label == "🚀 Run Lexicographic Optimization")
         return button.click().run(timeout=60)
+
+    def test_contribution_charts_omit_unconnected_plants_but_table_keeps_them(self):
+        app = self.set_case(self.fresh())
+        plants = app.session_state["plants_df"]
+        # Same facility name, distinct IDs. Only the first fits the hub.
+        app.session_state["plants_df"] = pd.concat(
+            [plants, plants.assign(id=2, co2_flow_mtpy=20.0)], ignore_index=True
+        )
+        app.run()
+        show_chart = st.altair_chart
+        ui_labels = {}
+
+        def capture_chart(chart, **kwargs):
+            if chart.title.startswith(("Total Captured", "Total Capture Cost", "Hub Load Contributions")):
+                svg = ET.fromstring(chart_to_svg(chart))
+                ui_labels[chart.title] = {
+                    node.text for node in svg.iter() if node.tag.endswith("}text")
+                }
+            return show_chart(chart, **kwargs)
+
+        with patch.object(st, "altair_chart", capture_chart):
+            app = self.run_optimization(app)
+        self.assertFalse(app.exception)
+        self.assertEqual(len(ui_labels), 3)
+        for title, labels in ui_labels.items():
+            with self.subTest(title=title):
+                self.assertIn("[1] Plant", labels)
+                self.assertNotIn("[2] Plant", labels)
+        table = next(f.value for f in app.dataframe if "start_calendar_year" in f.value.columns)
+        self.assertEqual(dict(zip(table.plant_id, table.selected)), {1: True, 2: False})
 
     def test_stale_result_is_invalidated_and_rerun_uses_new_inputs(self):
         app = self.run_optimization(self.set_case(self.fresh()))

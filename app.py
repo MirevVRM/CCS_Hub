@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import json
 import colorsys
+import math
 from dataclasses import asdict
 
 import altair as alt
@@ -21,6 +22,7 @@ from data_io import (
     scenario_fingerprint,
 )
 from analytics import build_hub_load_chart_data, build_result_analytics
+from input_charts import source_input_charts
 from optimizer import (
     OptimizationStatus,
     generate_results,
@@ -88,15 +90,20 @@ def clear_state_validation_error():
 
 
 def generate_distinct_colors(count: int) -> list[str]:
-    """Generate deterministic colors without a fixed 30-item palette."""
-    if count <= 0:
-        return []
-    colors = []
-    for index in range(count):
+    """Extend the manuscript's source palette for larger portfolios."""
+    colors = [
+        "#80b1d3", "#b3de69", "#fb8072", "#bebada", "#ffdf70",
+        "#8dd3c7", "#fccde5", "#bc80bd", "#bdbdbd", "#fdb462",
+    ][:max(0, count)]
+    for index in range(len(colors), count):
         hue = (index * 0.618033988749895) % 1.0
         red, green, blue = colorsys.hsv_to_rgb(hue, 0.65, 0.78)
         colors.append(f"#{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}")
     return colors
+
+
+def format_share(percent: float) -> str:
+    return "<0.01%" if 0 < percent < 0.01 else f"{percent:.2f}%"
 
 
 def round_numeric_for_display(dataframe: pd.DataFrame, decimals: int = 6) -> pd.DataFrame:
@@ -462,6 +469,18 @@ with tab_plants:
         hide_index=True
     )
 
+    inputs = st.session_state.plants_df
+    if not inputs.empty and st.session_state.state_validation_error is None:
+        if st.toggle("Show source input charts", key="show_source_input_charts"):
+            flow_chart, cost_chart = source_input_charts(inputs, generate_distinct_colors(len(inputs)))
+            for chart, title, stem in (
+                (flow_chart, "Annual pre-capture CO₂ by source", "source_flows"),
+                (cost_chart, "Unit capture cost by source", "unit_capture_costs"),
+            ):
+                export = apply_universal_chart_formatting(chart, force_black=True).properties(background="white")
+                st.altair_chart(export.properties(title=title), width="content", theme=None)
+                render_download_button(export, f"{stem}.svg", f"dl_{stem}")
+
 # ----------------- Tab 3: Optimization & Results -----------------
 with tab_opt:
     st.header("Optimization Engine")
@@ -599,43 +618,52 @@ with tab_opt:
         p_df['plant_label'] = p_df.apply(
             lambda row: f"[{int(row['plant_id'])}] {row['plant_name']}", axis=1
         )
-        selected_p_df = p_df[p_df['selected'] == True].copy()
-        
-        # Consistent Color Palette for Export & UI
-        all_plants = sorted(p_df['plant_label'].unique())
-        plant_color_scale = alt.Scale(
-            domain=all_plants,
-            range=generate_distinct_colors(len(all_plants)),
+        selected_p_df = p_df.loc[p_df['selected']].sort_values('plant_id').copy()
+
+        # Assign colors before filtering so a source keeps its color if selection changes.
+        ranked_sources = p_df.sort_values(
+            ['annual_generated_co2_mtpy', 'plant_id'], ascending=[False, True]
         )
-        if len(all_plants) > 30:
+        source_colors = dict(zip(ranked_sources['plant_id'], generate_distinct_colors(len(ranked_sources))))
+        plant_color_scale = alt.Scale(
+            domain=selected_p_df['plant_label'].tolist(),
+            range=selected_p_df['plant_id'].map(source_colors).tolist(),
+        )
+        if len(selected_p_df) > 30:
             st.info("Large portfolio: charts use unique ID-prefixed labels; use the tables for exact identification.")
         
         if not selected_p_df.empty and smry.total_captured_co2_mt > 0:
-            selected_p_df['co2_share_pct'] = (selected_p_df['cumulative_captured_co2_mt'] / smry.total_captured_co2_mt * 100).round(1)
-            selected_p_df['cost_share_pct'] = (selected_p_df['total_capture_cost_euro'] / smry.total_capture_cost_euro * 100).round(1)
+            selected_p_df['co2_share_pct'] = selected_p_df['cumulative_captured_co2_mt'] / smry.total_captured_co2_mt * 100
+            selected_p_df['cost_share_pct'] = selected_p_df['total_capture_cost_euro'] / smry.total_capture_cost_euro * 100
             
-            selected_p_df['co2_label'] = selected_p_df.apply(lambda x: f"{x['cumulative_captured_co2_mt']:.1f} Mt ({x['co2_share_pct']}%)", axis=1)
+            selected_p_df['co2_label'] = selected_p_df.apply(
+                lambda row: f"{row['cumulative_captured_co2_mt']:.3f} Mt ({format_share(row['co2_share_pct'])})",
+                axis=1,
+            )
             
             def fmt_cost(c):
                 if c >= 1e9: return f"€{c/1e9:.2f}B"
-                elif c >= 1e6: return f"€{c/1e6:.1f}M"
+                elif c >= 1e6: return f"€{c/1e6:.2f}M"
                 return f"€{c:,.0f}"
                 
-            selected_p_df['cost_label'] = selected_p_df.apply(lambda x: f"{fmt_cost(x['total_capture_cost_euro'])} ({x['cost_share_pct']}%)", axis=1)
+            selected_p_df['cost_label'] = selected_p_df.apply(
+                lambda row: f"{fmt_cost(row['total_capture_cost_euro'])} ({format_share(row['cost_share_pct'])})",
+                axis=1,
+            )
 
             hover = alt.selection_point(on='mouseover', empty=True, nearest=False, fields=['plant_label'])
             
             max_co2 = float(selected_p_df['cumulative_captured_co2_mt'].max())
             max_cost = float(selected_p_df['total_capture_cost_euro'].max())
             
-            sorted_co2 = selected_p_df.sort_values(by='cumulative_captured_co2_mt', ascending=False)['plant_label'].tolist()
-            sorted_cost = selected_p_df.sort_values(by='total_capture_cost_euro', ascending=False)['plant_label'].tolist()
+            sorted_co2 = selected_p_df.sort_values(['cumulative_captured_co2_mt', 'plant_id'], ascending=[False, True])['plant_label'].tolist()
+            sorted_cost = selected_p_df.sort_values(['total_capture_cost_euro', 'plant_id'], ascending=[False, True])['plant_label'].tolist()
 
             # --- CO2 Chart ---
             def get_bar_co2(interactive=True):
                 op = alt.condition(hover, alt.value(1.0), alt.value(0.4)) if interactive else alt.value(1.0)
                 return alt.Chart(selected_p_df).mark_bar(cornerRadiusEnd=3).encode(
-                    x=alt.X('cumulative_captured_co2_mt:Q', title='Captured CO₂ (Mt)', scale=alt.Scale(domain=[0, max_co2 * 1.30])),
+                    x=alt.X('cumulative_captured_co2_mt:Q', title='Captured CO₂ (Mt)', scale=alt.Scale(domain=[0, max_co2 * 1.30]), axis=alt.Axis(tickCount=6)),
                     y=alt.Y('plant_label:N', sort=sorted_co2, title=None),
                     color=alt.Color('plant_label:N', legend=None, scale=plant_color_scale),
                     opacity=op,
@@ -643,7 +671,7 @@ with tab_opt:
                         alt.Tooltip('plant_name:N', title='Plant'),
                         alt.Tooltip('plant_id:Q', title='Plant ID'),
                         alt.Tooltip('cumulative_captured_co2_mt:Q', title='CO2 Captured (Mt)', format='.3f'),
-                        alt.Tooltip('co2_share_pct:Q', title='Share (%)', format='.1f')
+                        alt.Tooltip('co2_share_pct:Q', title='Share (%)', format='.2f')
                     ]
                 )
 
@@ -658,7 +686,7 @@ with tab_opt:
                     text='co2_label:N', opacity=op
                 )
 
-            export_h = min(1200, max(300, len(selected_p_df)*42))
+            export_h = min(1200, 10 * math.ceil(len(selected_p_df) * 42 / 10))
             ui_h = min(800, max(200, len(selected_p_df)*32))
             chart_co2_ui = apply_universal_chart_formatting((get_bar_co2(True) + get_text_co2(ui_text_color(), True)).properties(title="Total Captured CO₂ Share", height=ui_h).add_params(hover))
             chart_co2_export = apply_universal_chart_formatting((get_bar_co2(False) + get_text_co2('#000000', False)).properties(
@@ -685,7 +713,7 @@ with tab_opt:
                         alt.Tooltip('plant_name:N', title='Plant'),
                         alt.Tooltip('plant_id:Q', title='Plant ID'),
                         alt.Tooltip('total_capture_cost_euro:Q', title='Capture Cost (€)', format=',.0f'),
-                        alt.Tooltip('cost_share_pct:Q', title='Share (%)', format='.1f')
+                        alt.Tooltip('cost_share_pct:Q', title='Share (%)', format='.2f')
                     ]
                 )
 
@@ -802,7 +830,11 @@ with tab_analytics:
         with col_g1:
             # Plant contributions remain sparse, while the scaffold below
             # preserves every year in the model horizon, including zero load.
-            active_only_df = py_df[py_df['active_in_year'] == True]
+            active_only_df = py_df.loc[py_df['active_in_year']]
+            load_axis_title = (
+                'Calendar-year average captured CO₂ (Mt/y)'
+                if active_only_df['capture_fraction'].lt(1).any() else 'Hub Load (Mt/y)'
+            )
             hub_timeline_df = build_hub_load_chart_data(
                 ye_df,
                 sys_params['annual_hub_capacity_mtpy'],
@@ -828,7 +860,7 @@ with tab_analytics:
                         axis=x_axis,
                         scale=alt.Scale(domain=horizon_years),
                     ),
-                    y=alt.Y('hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
+                    y=alt.Y('hub_load_mtpy:Q', title=load_axis_title),
                 )
                 contributions = alt.Chart(active_only_df).mark_bar(clip=False).encode(
                     x=alt.X(
@@ -837,8 +869,9 @@ with tab_analytics:
                         axis=x_axis,
                         scale=alt.Scale(domain=horizon_years),
                     ),
-                    y=alt.Y('contribution_to_hub_load_mtpy:Q', title='Hub Load (Mt/y)'),
+                    y=alt.Y('contribution_to_hub_load_mtpy:Q', title=load_axis_title),
                     color=alt.Color('plant_label:N', title='Plant', scale=plant_color_scale),
+                    order=alt.Order('plant_id:Q', sort='ascending'),
                     opacity=op,
                     tooltip=['plant_id', 'plant_name', 'calendar_year', 'contribution_to_hub_load_mtpy', 'capture_fraction', 'peak_capture_rate_mtpy']
                 )
@@ -852,7 +885,7 @@ with tab_analytics:
             # Layer and display
             chart_hub_ui = apply_universal_chart_formatting((get_hub_chart(True).add_params(hover_plant) + rule_chart).properties(title="Hub Load Contributions by Plant (Stacked)"))
             chart_hub_export = apply_universal_chart_formatting(
-                hub_load_export_chart(active_only_df, hub_timeline_df, plant_color_scale),
+                hub_load_export_chart(active_only_df, hub_timeline_df, plant_color_scale, load_axis_title=load_axis_title),
                 force_black=True,
             )
             
@@ -904,7 +937,7 @@ with tab_analytics:
             ).encode(x=alt.X('x:O'), y=alt.Y('limit:Q'), text='text:N')
             
             final_row = ye_df.iloc[[-1]].copy()
-            final_row['text'] = final_row['cumulative_storage_used_mt'].apply(lambda v: f"Used: {v:.1f} Mt")
+            final_row['text'] = final_row['cumulative_storage_used_mt'].apply(lambda v: f"Used: {v:.3f} Mt")
             
             def get_used_text(color_hex):
                 return alt.Chart(final_row).mark_text(
